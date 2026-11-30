@@ -1278,3 +1278,21 @@ Ghidra queries: `tmp/q-imenu1.json` → `tmp/deep36/`. Strings dump: `tmp/string
 - **Open (camera):**
   - whether `+0x68 ∉ {0,3}` really means recording
   - the switch timing at start/stop
+
+## 2026-12-01: public repo, tidy-up
+
+- **Camera:** the owner flashed `xl-titles-hourauto` (`083f7e45…56a7`) and reports it works: remaining when idle, elapsed when recording, about 1 s lag at start/stop (accepted). This confirms `[0x102b97f4+0x68] ∉ {0,3}` = recording, at least for normal start/stop.
+- **Repo:** https://github.com/papepopa/d7200fw (public, GPL-3.0, branch `main`). It contains:
+  - `README.md` (risks, builds, tool guides, AI disclosure: Claude Opus 5.5)
+  - `LICENSE`, `.gitignore`
+  - `tools/`, `tests/`, `scratch/`, `ghidra/scripts` + query JSONs
+  - this log, and the build READMEs
+- **Not in git:**
+  - `fw/orig/`, `fw/dec/`, every `.bin`/`.exe` and the `diff-report.md` files
+  - `ghidra/proj/`, `tmp/`, the upstream clone, the videos
+  - `notes/handover.md`
+  - The specs carry at most 244 non-zero original Nikon bytes each (the replaced bytes).
+- **Moved out of `tmp/`:**
+  - to `tests/` (paths fixed; all re-run PASS): `emutest.py` (47/47), `ucshim.py`, `layouttest.py` (from `tmp/idx3/`, PASS), `hourfmt_emu.py` (65 536/65 536), `hourauto_emu.py` (292 157/292 157)
+  - the other 30 analysis scripts to `scratch/`
+  - Older entries in this log still say `tmp/<name>.py`. `tmp/idx2/layouttest.py` and `tmp/idx2/emutest_before.py` stayed and no longer find `ucshim`.
