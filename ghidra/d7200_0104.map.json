@@ -1,0 +1,19 @@
+{
+  "base": "0x90020000",
+  "comment": "RAM copies performed by the B reset handler at 0x90272dc0 (see notes/findings.md). src = ROM address inside B, so RAM is byte-mapped onto ROM bytes.",
+  "ram": [
+    {"name": "RAM1_code", "dst": "0x10000000", "src": "0x910c2cd8", "len": "0x30364",  "perm": "rwx"},
+    {"name": "RAM2_data", "dst": "0x10030364", "src": "0x910f303c", "len": "0xf274",   "perm": "rw"},
+    {"name": "RAM3_word", "dst": "0x100a1680", "src": "0x91164360", "len": "0x4",      "perm": "rw"},
+    {"name": "RAM4_data", "dst": "0x100a1a80", "src": "0x91164380", "len": "0x53d5c",  "perm": "rw"}
+  ],
+  "bss": [
+    {"name": "BSS1", "start": "0x1003f5d8", "len": "0x620a8",  "perm": "rw"},
+    {"name": "BSS2", "start": "0x100a1684", "len": "0x3fc",    "perm": "rw"},
+    {"name": "BSS3", "start": "0x100f57dc", "len": "0x40a824", "perm": "rw"}
+  ],
+  "thumb_seeds": [
+    "0x90250426", "0x902504d2", "0x902504f4",
+    "0x90088ff8", "0x90089086", "0x90089114", "0x9008a3c4"
+  ]
+}

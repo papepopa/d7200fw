@@ -1,0 +1,7 @@
+{
+  "comment": "Any operand, referenced address or loaded literal between 20 and 200 Mbps (bps units), plus the same in kbps.",
+  "ranges": [
+    {"name": "bps_20M_200M",  "start": "20000000", "end": "200000001"},
+    {"name": "kbps_20k_200k", "start": "20000",    "end": "200001"}
+  ]
+}

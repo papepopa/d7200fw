@@ -1,0 +1,163 @@
+{
+  "model": "D5300",
+  "version": "1.03",
+  "base_file": "D5300_0103.bin",
+  "base_sha256": "59c893dfb15e79a8fd10507ac2aa84ffde6c6f0fea51d6a12d12e588c3d7ecff",
+  "expected_sha256": "0475c88fd1c72709aaf0599e42dc82f0741dc611b1f05ea073e6d5f0f2fbb5a7",
+  "source": "nikon-firmware-tools 89ad7354b6d721260b3e999061fefc51f3580ee0 Nikon-Patch-JS/src/nikon_patch/patches.c (D5300_0103_patches)",
+  "notes": "Reference patch set exported from Nikon-Patch for pipeline gate 5. expected_sha256 is the Nikon-Patch web tool output with all patches selected (fw/orig/ref-webtool/patched_D5300_0103.bin).",
+  "patches": [
+    {
+      "name": "Liveview (15min) No Timeout",
+      "nikon_patch_id": 1,
+      "block": "b930_103.bin",
+      "changes": [
+        {
+          "offset": "0x92e0",
+          "orig": "a0bb0d00",
+          "new": "8027cb05",
+          "why": "Nikon-Patch D5300_0103 'Liveview (15min) No Timeout' change 0 of 3"
+        },
+        {
+          "offset": "0xc0e8",
+          "orig": "a0bb0d00",
+          "new": "8027cb05",
+          "why": "Nikon-Patch D5300_0103 'Liveview (15min) No Timeout' change 1 of 3"
+        },
+        {
+          "offset": "0x2daf2c",
+          "orig": "a0bb0d00",
+          "new": "8027cb05",
+          "why": "Nikon-Patch D5300_0103 'Liveview (15min) No Timeout' change 2 of 3"
+        }
+      ]
+    },
+    {
+      "name": "Video 1080 HQ 64mbps Bit-rate",
+      "nikon_patch_id": 2,
+      "block": "b930_103.bin",
+      "changes": [
+        {
+          "offset": "0x1284e90",
+          "orig": "80de8002c00e1602",
+          "new": "0090d00300879303",
+          "why": "Nikon-Patch D5300_0103 'Video 1080 HQ 64mbps Bit-rate' change 0 of 20"
+        },
+        {
+          "offset": "0x1284ea0",
+          "orig": "80de8002c00e1602",
+          "new": "0090d00300879303",
+          "why": "Nikon-Patch D5300_0103 'Video 1080 HQ 64mbps Bit-rate' change 1 of 20"
+        },
+        {
+          "offset": "0x1284eb0",
+          "orig": "00366e01002d3101",
+          "new": "0090d00300879303",
+          "why": "Nikon-Patch D5300_0103 'Video 1080 HQ 64mbps Bit-rate' change 2 of 20"
+        },
+        {
+          "offset": "0x1284ec0",
+          "orig": "00366e01002d3101",
+          "new": "0090d00300879303",
+          "why": "Nikon-Patch D5300_0103 'Video 1080 HQ 64mbps Bit-rate' change 3 of 20"
+        },
+        {
+          "offset": "0x1284ed0",
+          "orig": "00366e01002d3101",
+          "new": "0090d00300879303",
+          "why": "Nikon-Patch D5300_0103 'Video 1080 HQ 64mbps Bit-rate' change 4 of 20"
+        },
+        {
+          "offset": "0x1284ee0",
+          "orig": "00366e01002d3101",
+          "new": "0090d00300879303",
+          "why": "Nikon-Patch D5300_0103 'Video 1080 HQ 64mbps Bit-rate' change 5 of 20"
+        },
+        {
+          "offset": "0x1284ef0",
+          "orig": "00366e01002d3101",
+          "new": "0090d00300879303",
+          "why": "Nikon-Patch D5300_0103 'Video 1080 HQ 64mbps Bit-rate' change 6 of 20"
+        },
+        {
+          "offset": "0x12848a0",
+          "orig": "c05d0000204e",
+          "new": "00fa000060ea",
+          "why": "Nikon-Patch D5300_0103 'Video 1080 HQ 64mbps Bit-rate' change 7 of 20"
+        },
+        {
+          "offset": "0x12848b8",
+          "orig": "c05d0000204e",
+          "new": "00fa000060ea",
+          "why": "Nikon-Patch D5300_0103 'Video 1080 HQ 64mbps Bit-rate' change 8 of 20"
+        },
+        {
+          "offset": "0x12848d0",
+          "orig": "c05d0000204e",
+          "new": "00fa000060ea",
+          "why": "Nikon-Patch D5300_0103 'Video 1080 HQ 64mbps Bit-rate' change 9 of 20"
+        },
+        {
+          "offset": "0x12848e8",
+          "orig": "c05d0000204e",
+          "new": "00fa000060ea",
+          "why": "Nikon-Patch D5300_0103 'Video 1080 HQ 64mbps Bit-rate' change 10 of 20"
+        },
+        {
+          "offset": "0x1284900",
+          "orig": "c05d0000204e",
+          "new": "00fa000060ea",
+          "why": "Nikon-Patch D5300_0103 'Video 1080 HQ 64mbps Bit-rate' change 11 of 20"
+        },
+        {
+          "offset": "0x1284918",
+          "orig": "10a40000b888",
+          "new": "00fa000060ea",
+          "why": "Nikon-Patch D5300_0103 'Video 1080 HQ 64mbps Bit-rate' change 12 of 20"
+        },
+        {
+          "offset": "0x1284930",
+          "orig": "10a40000b888",
+          "new": "00fa000060ea",
+          "why": "Nikon-Patch D5300_0103 'Video 1080 HQ 64mbps Bit-rate' change 13 of 20"
+        },
+        {
+          "offset": "0x1284948",
+          "orig": "c05d0000204e",
+          "new": "00fa000060ea",
+          "why": "Nikon-Patch D5300_0103 'Video 1080 HQ 64mbps Bit-rate' change 14 of 20"
+        },
+        {
+          "offset": "0x1284960",
+          "orig": "c05d0000204e",
+          "new": "00fa000060ea",
+          "why": "Nikon-Patch D5300_0103 'Video 1080 HQ 64mbps Bit-rate' change 15 of 20"
+        },
+        {
+          "offset": "0x1284978",
+          "orig": "c05d0000204e",
+          "new": "00fa000060ea",
+          "why": "Nikon-Patch D5300_0103 'Video 1080 HQ 64mbps Bit-rate' change 16 of 20"
+        },
+        {
+          "offset": "0x1284990",
+          "orig": "c05d0000204e",
+          "new": "00fa000060ea",
+          "why": "Nikon-Patch D5300_0103 'Video 1080 HQ 64mbps Bit-rate' change 17 of 20"
+        },
+        {
+          "offset": "0x12849a8",
+          "orig": "c05d0000204e",
+          "new": "00fa000060ea",
+          "why": "Nikon-Patch D5300_0103 'Video 1080 HQ 64mbps Bit-rate' change 18 of 20"
+        },
+        {
+          "offset": "0x12849f0",
+          "orig": "c05d0000204e",
+          "new": "00fa000060ea",
+          "why": "Nikon-Patch D5300_0103 'Video 1080 HQ 64mbps Bit-rate' change 19 of 20"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,2 @@
+{"comment": "MOV container code: users of the mdat/stco/moov fourcc constants, to look for a 4 GB size guard.",
+ "ranges": [], "funcs": ["0x900fe7d6", "0x900fe0b6", "0x900fd2da", "0x900fdb3c"]}

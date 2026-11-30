@@ -1,0 +1,163 @@
+{
+  "model": "D3300",
+  "version": "1.02",
+  "base_file": "D3300_0102.bin",
+  "base_sha256": "0484d43a471c64c2adcb0016868fcd937183e4f0b61ec964f6f23a62ad50152a",
+  "expected_sha256": "b33a62988b059f0a36fd17e771fa4972d83f173cec06736a7360c944a2df12aa",
+  "source": "nikon-firmware-tools 89ad7354b6d721260b3e999061fefc51f3580ee0 Nikon-Patch-JS/src/nikon_patch/patches.c (D3300_0102_patches)",
+  "notes": "Reference patch set exported from Nikon-Patch for pipeline gate 5. expected_sha256 is the Nikon-Patch web tool output with all patches selected (fw/orig/ref-webtool/patched_D3300_0102.bin).",
+  "patches": [
+    {
+      "name": "Video 1080 HQ 64mbps Bit-rate",
+      "nikon_patch_id": 1,
+      "block": "b860_102.bin",
+      "changes": [
+        {
+          "offset": "0x143c8bc",
+          "orig": "00366e01002d3101",
+          "new": "0090d00300879303",
+          "why": "Nikon-Patch D3300_0102 'Video 1080 HQ 64mbps Bit-rate' change 0 of 20"
+        },
+        {
+          "offset": "0x143c8cc",
+          "orig": "00366e01002d3101",
+          "new": "0090d00300879303",
+          "why": "Nikon-Patch D3300_0102 'Video 1080 HQ 64mbps Bit-rate' change 1 of 20"
+        },
+        {
+          "offset": "0x143c8d4",
+          "orig": "00366e01002d3101",
+          "new": "0090d00300879303",
+          "why": "Nikon-Patch D3300_0102 'Video 1080 HQ 64mbps Bit-rate' change 2 of 20"
+        },
+        {
+          "offset": "0x143c8e4",
+          "orig": "00366e01002d3101",
+          "new": "0090d00300879303",
+          "why": "Nikon-Patch D3300_0102 'Video 1080 HQ 64mbps Bit-rate' change 3 of 20"
+        },
+        {
+          "offset": "0x143c8f4",
+          "orig": "00366e01002d3101",
+          "new": "0090d00300879303",
+          "why": "Nikon-Patch D3300_0102 'Video 1080 HQ 64mbps Bit-rate' change 4 of 20"
+        },
+        {
+          "offset": "0x143c904",
+          "orig": "00366e01002d3101",
+          "new": "0090d00300879303",
+          "why": "Nikon-Patch D3300_0102 'Video 1080 HQ 64mbps Bit-rate' change 5 of 20"
+        },
+        {
+          "offset": "0x143c914",
+          "orig": "00366e01002d3101",
+          "new": "0090d00300879303",
+          "why": "Nikon-Patch D3300_0102 'Video 1080 HQ 64mbps Bit-rate' change 6 of 20"
+        },
+        {
+          "offset": "0x143c2c4",
+          "orig": "c05d0000204e",
+          "new": "00fa000060ea",
+          "why": "Nikon-Patch D3300_0102 'Video 1080 HQ 64mbps Bit-rate' change 7 of 20"
+        },
+        {
+          "offset": "0x143c2dc",
+          "orig": "c05d0000204e",
+          "new": "00fa000060ea",
+          "why": "Nikon-Patch D3300_0102 'Video 1080 HQ 64mbps Bit-rate' change 8 of 20"
+        },
+        {
+          "offset": "0x143c2f4",
+          "orig": "c05d0000204e",
+          "new": "00fa000060ea",
+          "why": "Nikon-Patch D3300_0102 'Video 1080 HQ 64mbps Bit-rate' change 9 of 20"
+        },
+        {
+          "offset": "0x143c30c",
+          "orig": "c05d0000204e",
+          "new": "00fa000060ea",
+          "why": "Nikon-Patch D3300_0102 'Video 1080 HQ 64mbps Bit-rate' change 10 of 20"
+        },
+        {
+          "offset": "0x143c324",
+          "orig": "c05d0000204e",
+          "new": "00fa000060ea",
+          "why": "Nikon-Patch D3300_0102 'Video 1080 HQ 64mbps Bit-rate' change 11 of 20"
+        },
+        {
+          "offset": "0x143c348",
+          "orig": "c05d0000204e",
+          "new": "00fa000060ea",
+          "why": "Nikon-Patch D3300_0102 'Video 1080 HQ 64mbps Bit-rate' change 12 of 20"
+        },
+        {
+          "offset": "0x143c360",
+          "orig": "c05d0000204e",
+          "new": "00fa000060ea",
+          "why": "Nikon-Patch D3300_0102 'Video 1080 HQ 64mbps Bit-rate' change 13 of 20"
+        },
+        {
+          "offset": "0x143c36c",
+          "orig": "c05d0000204e",
+          "new": "00fa000060ea",
+          "why": "Nikon-Patch D3300_0102 'Video 1080 HQ 64mbps Bit-rate' change 14 of 20"
+        },
+        {
+          "offset": "0x143c384",
+          "orig": "c05d0000204e",
+          "new": "00fa000060ea",
+          "why": "Nikon-Patch D3300_0102 'Video 1080 HQ 64mbps Bit-rate' change 15 of 20"
+        },
+        {
+          "offset": "0x143c39c",
+          "orig": "c05d0000204e",
+          "new": "00fa000060ea",
+          "why": "Nikon-Patch D3300_0102 'Video 1080 HQ 64mbps Bit-rate' change 16 of 20"
+        },
+        {
+          "offset": "0x143c3b4",
+          "orig": "c05d0000204e",
+          "new": "00fa000060ea",
+          "why": "Nikon-Patch D3300_0102 'Video 1080 HQ 64mbps Bit-rate' change 17 of 20"
+        },
+        {
+          "offset": "0x143c3cc",
+          "orig": "c05d0000204e",
+          "new": "00fa000060ea",
+          "why": "Nikon-Patch D3300_0102 'Video 1080 HQ 64mbps Bit-rate' change 18 of 20"
+        },
+        {
+          "offset": "0x143c414",
+          "orig": "c05d0000204e",
+          "new": "00fa000060ea",
+          "why": "Nikon-Patch D3300_0102 'Video 1080 HQ 64mbps Bit-rate' change 19 of 20"
+        }
+      ]
+    },
+    {
+      "name": "Liveview (15min) No Timeout",
+      "nikon_patch_id": 2,
+      "block": "b860_102.bin",
+      "changes": [
+        {
+          "offset": "0x92f0",
+          "orig": "a0bb0d00",
+          "new": "8027cb05",
+          "why": "Nikon-Patch D3300_0102 'Liveview (15min) No Timeout' change 0 of 3"
+        },
+        {
+          "offset": "0xc318",
+          "orig": "a0bb0d00",
+          "new": "8027cb05",
+          "why": "Nikon-Patch D3300_0102 'Liveview (15min) No Timeout' change 1 of 3"
+        },
+        {
+          "offset": "0x3039f0",
+          "orig": "a0bb0d00",
+          "new": "8027cb05",
+          "why": "Nikon-Patch D3300_0102 'Liveview (15min) No Timeout' change 2 of 3"
+        }
+      ]
+    }
+  ]
+}

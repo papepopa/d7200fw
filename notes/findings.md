@@ -1,0 +1,1280 @@
+# D7200 patch port: findings log
+
+## Camera
+
+- Body: Nikon D7200
+- Firmware on camera: **C 1.04**, **L 2.009** (checked 2026-11-30)
+- Nikon-Patch only recognizes D7200 **1.02**, so whether 1.04 decodes with our tools decides if a downgrade is needed.
+
+## Original files (fw/orig/, read-only)
+
+Hashes taken 2026-11-30, identical before and after moving into `fw/orig/`.
+
+| File | Size (bytes) | SHA256 |
+|---|---|---|
+| `D7200_0102.bin` | 19876475 | `429ce030db8c9cf2f3c8d4eb026cfaa08968a3909995a49cd90217bdd484d29e` |
+| `D7200_0104.bin` | 19676347 | `68cc80ff6308ab1b8cd05d3d13efee5637a0abb384996e60d5e17ffe894e8cec` |
+| `D5300_0103.bin` | 23852324 | `59c893dfb15e79a8fd10507ac2aa84ffde6c6f0fea51d6a12d12e588c3d7ecff` |
+| `D3300_0102.bin` | 24641548 | `0484d43a471c64c2adcb0016868fcd937183e4f0b61ec964f6f23a62ad50152a` |
+| `F-D7200-V102W.exe` | 18596312 | `97692250c075db3d334a63cf54080d12d5bdbb35160260c18824cdd1f52b84b8` |
+| `F-D7200-V104W.exe` | 18395616 | `958c3ff2090a2668c767974146e2dfb6c3e0cc43d3d41c94cca1b129045c597a` |
+| `F-D5300-V103W.exe` | 20204088 | `2636fa5d7d3453d121ec6ad0690ab70301b75ce17c7f2b4ecca3d956f8f5eab7` |
+| `F-D3300-V102W.exe` | 21354728 | `fe37673b7dddbf3004a9951ed9d1f6cef3d6505b538a132c8ccf59272306f08c` |
+
+### Nikon-Patch web tool outputs (fw/orig/ref-webtool/, read-only)
+
+Reference outputs for the pipeline gate (rule 5). Patch selection used in the web tool: **not yet confirmed** (diff shape suggests both LiveView no-timeout and 64 Mbps bitrate).
+
+| File | Size (bytes) | SHA256 |
+|---|---|---|
+| `patched_D5300_0103.bin` | 23852324 | `0475c88fd1c72709aaf0599e42dc82f0741dc611b1f05ea073e6d5f0f2fbb5a7` |
+| `patched_D3300_0102.bin` | 24641548 | `b33a62988b059f0a36fd17e771fa4972d83f173cec06736a7360c944a2df12aa` |
+
+## Tools repo
+
+- `tools/nikon-firmware-tools`, cloned 2026-11-30
+- HEAD `89ad7354b6d721260b3e999061fefc51f3580ee0` (2026-10-27)
+
+## First observations (encrypted packages, unverified)
+
+Byte-level diff of stock vs web-tool output, done on the still-encrypted packages:
+
+| Cluster | D5300 1.03 offset | D3300 1.02 offset | Shape |
+|---|---|---|---|
+| 1 | `0x109352` | `0xc9362` | 4 bytes (one instruction/literal?) |
+| 2 | `0x10c15a` | `0xcc38a` | 4 bytes |
+| 3 | `0x3daf9e` | `0x3c3a62` | 4 bytes |
+| 4 | `0x1384912`–`0x1384f69` | `0x14fc336`–`0x14fc98d` | table, 24-byte stride, 2+2 bytes changed per entry (bitrate table?) |
+| 5 | `0x16bf512` (size `0x16bf524`) | `0x177fffa` (size `0x178000c`) | 2 bytes, exactly 0x12 before EOF (B checksum + 16-byte trailer?) |
+
+- Diff counts: D5300 112 bytes, D3300 108 bytes.
+- The first 0x40 bytes are nearly identical across D3300, D5300 and D7200 packages (0x00–0x1F all `0x20`). This hints at a fixed position-keyed XOR stream, which would mean ciphertext diff offsets equal plaintext diff offsets. **Hypothesis only.** → **Confirmed** (see below).
+
+---
+
+## 2026-11-30: package format, gates, tooling
+
+### Package format (verified on all four packages)
+
+Source: `Nikon-Patch-JS/src/nikon_patch/{xor.c,nikon_patch.c}` and `Nikon-Patch/LocalUI/{Package.cs,CRC.cs}`.
+
+- **XOR:** whole file, `raw[i] = enc[i] ^ Ord1[i & 0xFF] ^ Ord2[(i>>8) & 0xFF] ^ Ord3[(i>>16) & 0xFF]`. One fixed keystream for all models (D3300, D5300, D7200 1.02 and 1.04). The C# copy has `0x100` at `Xor_Ord3[10]`; as a byte that is `0x00`, same as the C copy.
+- **Header (decoded):** at `0x20`: u32 BE block count, u32 BE header length, 2 × u32 reserved (0). At `0x30`: 32-byte entries `name[16]`, u32 BE start, u32 BE length, 8 extra bytes.
+- **Block checksum:** last 2 bytes of every block = CRC-16/XMODEM (poly 0x1021, init 0) over the rest of the block, big-endian. Python: `binascii.crc_hqx(block[:-2], 0)`.
+- **Trailer:** 16 bytes after the last block: 2 bytes + 14 zero bytes. Not CRC-XMODEM (init 0 or 0xFFFF) of the decoded or encrypted data, not a 16-bit sum. **Nikon-Patch never updates it**, and its patched D3300/D5300 files are used in the field, so it is left untouched. For the D7200 this is an assumption (no patched D7200 file has ever been flashed).
+  - Side note: any CRC-XMODEM over data that includes self-CRC'd blocks is invariant under patching (linearity), so even if the trailer is some such checksum, patching cannot break it.
+- **Nikon-Patch identifies inputs by MD5.** Ours match its table for D3300 1.02 (`e0d3977a…`), D5300 1.03 (`d95821aa…`), D7200 1.02 (`c782a307…`). D7200 1.04 (`eb986158…`) is not in its table.
+
+### Block layout
+
+| Package | Block 0 (A) | Block 1 | Block 2 (B) |
+|---|---|---|---|
+| D3300 1.02 | `a860_010101.bin` @`0x70` len `0xc0002` | **B** `b860_102.bin` @`0xc0072` len `0x16bff8a` | — |
+| D5300 1.03 | `a930_010103.bin` @`0x70` len `0x100002` | **B** `b930_103.bin` @`0x100072` len `0x15bf4a2` | — |
+| D7200 1.02 | `a1230_010200.bin` @`0x90` len `0xc0002` | `_wma_ver01.00.00` (+`crc.bin` in extra bytes) @`0xc0092` len `0x6bb37` | `b1230_102d.bin` @`0x12bbc9` len `0x11c8ea2` |
+| D7200 1.04 | `a1230_010300.bin` @`0x90` len `0xc0002` | `_wma_ver01.00.00` (identical CRC `cfc4`) @`0xc0092` len `0x6bb37` | `b1230_104.bin` @`0x12bbc9` len `0x11980e2` |
+
+- **On the D7200, B is block 2, not 1.** Block 1 is probably wireless (WMA) firmware. Patch specs therefore name the block, never an index.
+- D7200 1.04 also changes the A firmware (`a1230_010200` → `a1230_010300`).
+
+### Gates
+
+| Package | Gate 3 (round trip) | Gate 4 (all block CRCs) | Gate 5 (web tool) |
+|---|---|---|---|
+| D3300 1.02 | PASS | PASS | PASS, byte-identical to `patched_D3300_0102.bin` |
+| D5300 1.03 | PASS | PASS | PASS, byte-identical to `patched_D5300_0103.bin` |
+| D7200 1.02 | PASS | PASS | n/a (no D7200 patches exist) |
+| D7200 1.04 | PASS | PASS | n/a |
+
+- The web-tool reference files only match when **both** patches are applied, so both were selected in the web tool.
+- The web tool recomputes the CRC of every block; nkfw only recomputes touched B blocks. Same result, because all stock CRCs are valid (gate 4).
+
+### Decision: base firmware = D7200 **1.04**
+
+- Camera is on C1.04, and 1.04 decodes and passes gates 3/4 with the same keys, so **no downgrade needed**.
+- Nikon-Patch knowing only 1.02 doesn't matter: it has zero D7200 patches.
+- D7200 1.02 stays useful as a second data point (diffing 1.02 vs 1.04 to separate code from relocation noise).
+
+### Reference patches decoded
+
+**LiveView (15 min) no timeout** (D5300 1.03 / D3300 1.02): pure data, three little-endian u32 literals, `0x000DBBA0` (900 000 ms = 15 min) → `0x05CB2780` (97 200 000 ms = 27 h).
+
+| Model | B offsets |
+|---|---|
+| D5300 1.03 | `0x92e0`, `0xc0e8`, `0x2daf2c` |
+| D3300 1.02 | `0x92f0`, `0xc318`, `0x3039f0` |
+
+On both, each 15-min literal sits next to 5-min (`0x000493E0`) and 30-min (`0x001B7740`) literals: literal pools of the functions that use them.
+
+**Video 1080 HQ 64 Mbps** (D5300 1.03): 20 changes in B, two structures (the C# names say "be", but values are little-endian):
+- 7 × 8 bytes at 16-byte stride (`0x1284e90`…`0x1284ef0`): u32 pairs in **bps**. `24 000 000 / 20 000 000` or `42 000 000 / 35 000 000` → `64 000 000 / 60 000 000`.
+- 13 × 6 bytes at 24-byte stride (`0x12848a0`…`0x12849f0`): u32 + u16 in **kbps**. `24000 / 20000` or `42000 / 35000` → `64000 / 60000`.
+- D3300 1.02 uses the same values at `0x143c2c4`… / `0x143c8bc`….
+
+### D7200 LiveView: **not needed**
+
+- The human confirmed that c4 Monitor off delay > Live view offers **5, 10, 15, 20, 30 min and No limit**, so the D7200 already supports no timeout.
+- Matching evidence in D7200 B (same offsets in 1.02 and 1.04): the 15-min literal `0x000DBBA0` appears **once**, at `0x28a3a0`, inside a run of (u32, u32) pair tables at `0x28a2d0`–`0x28a414`. One of them reads `(1, 5m) (2, 10m) (3, 15m) (4, 20m) (5, 30m) (6, 0xFFFFFFFF)`. `0xFFFFFFFF` is very likely "No limit". Whether pairs are (index, value) or (value, index) is unresolved. Neighbouring tables look like the other c4 delays and the standby timer (4 s … 30 min, `0xFFFFFFFF`).
+- Next target is therefore the **64 Mbps bitrate** patch.
+
+### Tooling
+
+- `tools/nkfw.py`, self-contained (XOR tables embedded and cross-checked against the repo's `xor.c`):
+  - `info PKG`: header, blocks, roles, CRC status, trailer, round trip.
+  - `decode PKG OUTDIR`: each block as `<index>_<name>` plus `manifest.json`; refuses a non-empty OUTDIR.
+  - `build BASE SPEC.json OUTDIR`: writes `OUTDIR/<official name>.bin` and `OUTDIR/diff-report.md`.
+  - `selftest`: gates 3, 4, 5 → currently **ALL PASS**.
+- Patch spec JSON: `base_file`, `base_sha256`, optional `expected_sha256`, and `patches[]` of `{name, block, changes[{offset, orig, new, why}]}`. Offsets are relative to the named block.
+- Reference specs `tools/patches/D5300_0103.json` and `D3300_0102.json` were exported from `patches.c` @ `89ad735` by `tmp/export_ref_patches.py`.
+- `build` guards, each tested and refused as intended:
+  - wrong base SHA256
+  - original-bytes mismatch
+  - target is the A block or the `_wma` block (only `b<digits>_*.bin` allowed)
+  - change touches the block CRC
+  - unequal orig/new length
+  - no-op change
+  - overlapping changes
+  - `expected_sha256` mismatch
+  - existing output file (no overwrite)
+- After writing, `build` re-decodes and checks:
+  - header, block table and trailer identical
+  - untouched blocks (incl. A) byte-identical
+  - all CRCs valid
+  - only the listed bytes and the touched block's CRC differ
+  - encrypted diff offsets == decoded diff offsets
+- CLI test: building the D5300 reference into `tmp/buildtest-d5300/` gives SHA256 `0475c88f…`, identical to the web tool.
+
+---
+
+## 2026-11-30: 64 Mbps bitrate analysis
+
+Decoded blocks are in `fw/dec/<pkg>/` (via `nkfw.py decode`). Code is **Thumb-2** (calls into ARM helpers via BLX). Analysis so far is capstone only: `tmp/{dump,txref,calls}.py`. Ghidra has not been used yet.
+
+### B load address
+
+- D7200 B, like the D5300: load base **`0x90020000`**. The reset vector at B+`0x20` = `0x90272dc0` (inside B). The version string `Ver.1.04` is at B+`0x48`.
+- D7200 is not listed in `FirmwareNotes.md`. RAM relocation blocks are not mapped yet; not needed so far, because the bitrate data and its readers are all in ROM.
+
+### D5300 1.03 reference: two separate tables
+
+1. **kbps table = encoder rate control** at B+`0x128489c` (addr `0x912a489c`).
+   - 12-byte records `(1, max kbps, avg kbps)`, index = size·120 + rate·24 + quality·12.
+   - Reader at `0x900eb088` (also `0x900eb0a4`, `0x900eb12c`) does `ldm` of the 3 words, then `[cfg+0x44]` = word0 (→ `[cfg+0x24]` = 2 when nonzero), `[cfg+0xc]` = avg, `[cfg+0x10]` = max.
+   - The patch changes 13 HQ records (24k/20k or 42k/35k → 64k/60k).
+2. **bps table = size/time lookup** at B+`0x1284e90`.
+   - 16-byte rows `(HQ max, HQ avg, N max, N avg)` per size×rate. Row = size·5 + rate.
+   - Reader at `0x90146980` returns **only the max** (`ldr r0, [row, quality·8]`).
+   - Literal `0x177000` sits right next to it (`0x90146c88`).
+   - The patch changes 7 HQ pairs → 64M/60M.
+
+### D7200 1.04: one table does both jobs
+
+**Video mode record table** at B+**`0x2acd8c`** (addr `0x902ccd8c`), 22 × 28-byte records, same offset in 1.02. Record = `u16 W, u16 H, u32 rate_num, u32 rate_den, u32 gop, u32 max_bps, u32 avg_bps, u32 flag(=1)`.
+
+| idx | mode | quality | max/avg Mbps |
+|---|---|---|---|
+| 0 / 1 | 1920×1080 59.94p | HQ / Normal | 42/35, 24/20 |
+| 2 / 3 | 1920×1080 50p | HQ / N | 42/35, 24/20 |
+| 4 / 5 | 1920×1080 29.97p | HQ / N | 24/20, 12/10 |
+| 6 / 7 | 1920×1080 25p | HQ / N | 24/20, 12/10 |
+| 8 / 9 | 1920×1080 23.976p | HQ / N | 24/20, 12/10 |
+| 10 / 11 | 1280×720 59.94p | HQ / N | 24/20, 12/10 |
+| 12 / 13 | 1280×720 50p | HQ / N | 24/20, 12/10 |
+| 14 / 15 | 1280×720 29.97p | HQ / N | 12/10, 8/6 |
+| 16 / 17 | 1280×720 25p | HQ / N | 12/10, 8/6 |
+| 18 / 19 | 640×424 29.97p | HQ / N | 8/7, 5/4 |
+| 20 / 21 | 640×424 25p | HQ / N | 8/7, 5/4 |
+
+Records 14–21 are not selectable in the D7200 movie menu (as far as known).
+
+Readers (from a literal-pool scan, a BL/BLX scan of all of B, and a MOVW/MOVT scan, which found none):
+
+- **`0x90250426` mode→index mapper:** r0 = size (0 = 1080, 1 = 720, 2 = 640×424), r1 = rate (0 = 60, 1 = 50, 2 = 30, 3 = 25, 4 = 24), r2 = quality (0 → even = HQ). Returns idx 0..0x15.
+- **`0x902504d2` record copy:** `memcpy(dst, table + idx·28, 28)` (the only load of the table literal, at `0x90250518`). Called from 4 places:
+  - `0x90088ff8` **remaining recording time**: (free bytes − 4 MB) / (max_bps/8 + 512 + audio B/s {0, `0x2ee00`, `0x5333`}) − 2 s, capped at `0x587c7` s. Literals `0x587c7`, `0x2ee00` and **`0x177000`** sit right after it (`0x9008919c`–`0x900891a0`). This is the module equivalent to the D5300 bps-table reader, which has `0x177000` next to it too.
+  - `0x90089086` clip **size estimate**: (max_bps/8 + 512) × (ms/1000 + 2) + 4 MB.
+  - `0x90089114` **getter**: returns max_bps (= the D5300 bps lookup).
+  - `0x9008a3c4` **encoder config builder**: copies W, H, num, den, gop, max, avg, flag into the config struct (`[cfg+0x10]`…`[cfg+0x2c]`) (= the D5300 kbps reader).
+- **`0x902504f4`**: returns `gop` (tail-called from `0x90089110`).
+
+**Conclusion:** the D5300's two patched tables (encoder kbps + bps used for size/time) map onto this single table on the D7200. Changing max/avg of the HQ records covers both, and the remaining-time display updates automatically.
+
+### Draft patch: `tmp/D7200_0104_hq64.draft.json` (not yet built to `fw/out/`)
+
+- 7 changes, the user-selectable HQ records 0, 2, 4, 6, 8, 10, 12: 8 bytes at record+0x10 → `0090d003 00879303` (64 000 000 / 60 000 000), the same values as the D5300 patch.
+- B offsets: `0x2acd9c`, `0x2acdd4` (were 42/35); `0x2ace0c`, `0x2ace44`, `0x2ace7c`, `0x2aceb4`, `0x2aceec` (were 24/20).
+- B CRC `c8cc` → `c6c0` at package offset `0x12c3ca9`.
+- In-memory dry run: all checks pass, 48 bytes differ, output SHA256 would be `1299ab8a484951a523fc46232ffbd474796fdc116ce72a2445525717bd95d250`.
+
+### Confidence
+
+- That the table holds the video bitrate per mode/quality: **high** (W×H, frame rates, GOP = fps/2 and the bitrate ladder all match the manual's modes; the mapper semantics are consistent).
+- That these are the only readers: **medium-high** (literal, BL/BLX and MOVW/MOVT scans; no full Ghidra xref pass; an indirect pointer copy elsewhere can't be fully ruled out).
+- That the camera records ~64 Mbps without side effects: **medium**. Same Expeed 4 generation, same values field-proven on the D5300/D3300, but never run on a D7200.
+
+### Known risks and unknowns
+
+- The card needs a sustained ≥ 8 MB/s write speed (U3 recommended).
+- 64 Mbps peak is slightly above the H.264 High-profile Level 4.2 cap (62.5 Mbps); the D5300 patch does the same and plays fine in practice.
+- Larger files: 4 GB ≈ 8.5 min at 64 Mbps. How the D7200 handles the 4 GB / 29:59 limits at this rate is untested.
+- `0x177000` (1.5 MB) next to the remaining-time code: purpose unknown, but the D5300 has the same constant in the same spot and works at 64 Mbps.
+- 1080p50/60 on the D7200 is 1.3× crop only; the encoder load is assumed similar to the D5300's 1080p60.
+
+---
+
+## 2026-11-30: exhaustive verification
+
+### Byte-level exhaustive scan (`tmp/exhaustive.py`, independent of Ghidra)
+
+Over the whole decoded B block of D7200 1.04:
+
+1. **Words pointing into the table** (`0x902ccd8c`–`0x902ccff4`), tested at *every* byte alignment, not just 4-aligned: **3 hits, only 1 of them aligned.**
+   - `B+0x230518` (addr `0x90250518`) → `0x902ccd8c` = record 0, field +0. This is the single literal-pool slot, loaded only by `0x902504e2` and `0x90250502` (inside the two accessor functions `0x902504d2` and `0x902504f4`).
+   - `B+0xb81536` and `B+0xc6e38a` are **unaligned** and sit inside dense non-code data (hex dumps look like compressed/entropy-coded blobs). Coincidental byte sequences, not pointers.
+2. **Every (max, avg) bitrate pair used by the table** — 42/35, 24/20, 12/10, 8/6, 8/7, 5/4 Mbps — occurs in B **only inside the table**. Zero occurrences anywhere else. So there is no second bitrate table, and no duplicated copy of this one.
+3. **Frame-size words** (`1920x1080`, `1280x720`, `640x424`) occur in other tables (notable clusters at `B+0x288e38`, `B+0x2c45c0`, `B+0xca5630`, several with a 440-byte stride), but those hold only `(resolution, id, fps)` triples or plain resolution lists — **no bitrates** (consistent with point 2). Example: `B+0x288e38` = `(720x1280, 5, 60) (1080x1920, 0x10, 60) (1080x1920, 0x11, 50) …`.
+4. **The table is byte-identical between D7200 1.02 and 1.04**, at the same offset. The patch therefore ports to 1.02 unchanged, apart from the block name and the CRC.
+
+### Ghidra setup (`ghidra/scripts/nkghidra.py`, `ghidra/d7200_0104.map.json`)
+
+pyghidra 3.2.0 / Ghidra 12.2, ARM:LE:32:v7, image base `0x90020000`.
+
+D7200 1.04 RAM map, read out of the B reset handler at `0x90272dc0` (same 4-copy shape as the D5300, whose extracted map matches `FirmwareNotes.md` exactly, which validates the extraction method):
+
+| Block | RAM | Length | Source in B | Perms |
+|---|---|---|---|---|
+| RAM1_code | `0x10000000` | `0x30364` | `0x910c2cd8` (B+`0x10a2cd8`) | rwx |
+| RAM2_data | `0x10030364` | `0xf274` | `0x910f303c` (B+`0x10d303c`) | rw |
+| RAM3_word | `0x100a1680` | `0x4` | `0x91164360` (B+`0x1144360`) | rw |
+| RAM4_data | `0x100a1a80` | `0x53d5c` | `0x91164380` (B+`0x1144380`) | rw |
+
+Plus uninitialized BSS fillers at `0x1003f5d8`, `0x100a1684` and `0x100f57dc` so references into RAM resolve. Mapping RAM1 matters for completeness: without it, a reader living in relocated kernel code would be invisible.
+
+Stages: `setup` (import, base, byte-mapped RAM blocks, seed the ARM vector table + the known Thumb entry points), `analyze` (auto-analysis with **ARM Aggressive Instruction Finder** enabled, so stray code is still disassembled), `report` (every reference reaching the table, two levels deep through literal pools; callers; decompilation; and a code/data/undefined coverage breakdown per block, as an honesty check on how much of B was actually understood).
+
+### Build: `fw/out/d7200-0104-hq64mbps/`
+
+Spec `tools/patches/D7200_0104_hq64.json`, built with `tools/nkfw.py build`. All verification checks pass; 48 bytes differ (7 × 8 bytes + the 2-byte B CRC). See that folder's `diff-report.md` and `README.md`.
+
+- Output SHA256 `1299ab8a484951a523fc46232ffbd474796fdc116ce72a2445525717bd95d250`, MD5 `ebcf83b21177728a7a77c1f34b383a64`.
+- Semantic recheck of the built file: re-decoded, all 22 records parsed; the 7 HQ records read 64/60 Mbps, the other 15 are unchanged.
+
+### Ghidra results (D7200 1.04)
+
+Project `ghidra/proj` (`d7200_0104`). Pyghidra gotchas hit on the way:
+- `FlatProgramAPI.toAddr(int)` overflows for `0x9xxxxxxx`; pass a hex string.
+- `open_program` already holds a transaction.
+- `open_project` needs an absolute path.
+- `program_context` never saves.
+- Analysis options only exist after `AutoAnalysisManager.initializeOptions()`.
+
+**Analysis:** 21 482 functions, 1 033 727 instructions, 81 663 defined data, with *ARM Aggressive Instruction Finder* and *ARM Constant Reference Analyzer → Switch Table Recovery* enabled.
+
+Coverage:
+
+| Block | Code | Data | Undefined |
+|---|---|---|---|
+| RAM1_code | 92.9 % | 4.2 % | 2.9 % |
+| ROM_B | 14.5 % (2.7 MB) | 9.4 % | 76.2 % |
+
+The undefined part is mostly resources and compressed blobs. The byte-level scans cover those bytes anyway.
+
+**Reference manager alone is not enough.** Ghidra's reference database had a single link into the table (the GOP read `ldr r0,[r0,#0xc]` at `0x9025050c`). The literal at `0x90250518` stays undefined bytes (not a typed pointer, since *Create Data from pointer* is off), so the record-copy path has no stored reference. Hence the instruction-level scan.
+
+**Instruction-level scan** (`nkghidra.py insnscan`, `ghidra/d7200_0104.insnscan.json`): every instruction's operands, referenced addresses, and values loaded through referenced literals. 21 hits, all expected:
+- table address loaded only at `0x902504e2` (`FUN_902504d2`) and `0x90250502` (`FUN_902504f4`), both from literal `0x90250518`
+- GOP field read at `0x9025050c`
+- `FUN_902504d2` called only at `0x90089008`, `0x9008909a`, `0x90089122`, `0x9008a3d4`
+- `FUN_902504f4` reached only by `b.w` at `0x90089110` (`FUN_90089108`)
+- mapper `FUN_90250426` called only from the two accessors
+
+This matches the independent byte-level scans exactly. Those scans were extended to B.W / B<cond>.W tail calls, Thumb `|1` function pointers and ARM-mode MOVW/MOVT, all with zero extra hits (`tmp/branches.py`).
+
+**Decompiler confirms the reader semantics.** The encoder config `FUN_9008a3c4` stores `cfg[9] = max_bps`, `cfg[10] = avg_bps`; the time and size code uses `max_bps >> 3`; the getter returns `max_bps`. So the patched values reach the encoder and the time/size math directly.
+
+**Clamp search** (`ghidra/d7200_0104.bitrates.json`): every instruction-level constant in 20–200 M (bps) or 20 k–200 k (kbps) was checked.
+- 16 round bps values; every one decompiled and identified:
+  - `FUN_10018544` / `FUN_10018c70` and their ROM copies: kernel clock/device init (400/200/50/48 MHz)
+  - `FUN_90076604` → `FUN_9003483e`: 50 MHz timer reloads on IRQ `0x31`/`0x32`
+  - `FUN_90075d94` / `FUN_90021ce6`: 100 MHz device init and serial divider
+  - `FUN_900af5ea`: geometry math
+  - `FUN_900e7c76`: ×12-stride still-image buffer-size table
+  - `FUN_900d0628` / `FUN_900d0a0e`: a metadata record writer with a fixed value
+  - `FUN_9017c35a`: number formatter with a powers-of-ten table
+  - `FUN_910f6a88`: aggressive-finder junk inside RAM2 *data* source bytes
+- No `42000`/`35000` anywhere in code. The six `24000` hits are frame-rate numerators (`movw #0x5dc0` near frame-rate code).
+- **Nothing caps a video bitrate.**
+
+**Neighbour structures can't spill into the table:**
+- `0x902ccc40`–`0x902cccd8`: string (ptr, len) table + ops tables of Thumb function pointers.
+- `0x902ccd50` / `0x902ccd68`: cumulative days per month (normal / leap year) + default date 2013-01-01 at `0x902ccd80`. Users `FUN_901fe2d0`, `FUN_901fe33c` (month loop bounded `< 0xb`) and `FUN_901fe584` read at most `0x902ccd88`+4 → the last byte touched is `0x902ccd8b`, one before record 0.
+- `0x902ccff4`: two 3-word sets (`0x1010000N`), then `"NIKON D7200"` at `0x902cd00c`. Users `FUN_90250750` / `FUN_90250adc` read only positive offsets `+0`…`+0x14`.
+
+**Verdict:** every path to the video bitrate values is accounted for. The only remaining uncertainty is runtime: whether the D7200's encoder hardware sustains 64 Mbps cleanly. That can only be settled on the camera.
+
+---
+
+## 2026-11-30: clip length limits and the 4 GB problem
+
+### Per-mode max clip length table
+
+At B+**`0x2ddd98`** (addr `0x902fdd98`): u32 milliseconds, index **size·10 + rate·2 + quality** (30 slots, quality 0 = High).
+- Read only by `FUN_90111936`: one literal at `0x90111d9c`, loaded once at `0x901119a2`.
+- Not changed by the 64 Mbps patch.
+
+| Mode | High quality | Normal |
+|---|---|---|
+| 1080p 59.94/50 | **10 min** (`600000`) | 20 min |
+| 1080p 29.97/25/23.976 | **20 min** (`1200000`) | 29:59 (`1799000`) |
+| 720p 59.94/50 | **20 min** | 29:59 |
+| 720p 30/25, 640×424 | 29:59 | 29:59 |
+
+HQ table offsets for the 7 patched modes: `0x2ddd98`, `0x2ddda0`, `0x2ddda8`, `0x2dddb0`, `0x2dddb8`, `0x2dddc0`, `0x2dddc8`.
+
+### How the clip limit is enforced
+
+- `FUN_901119b4` (recording) and `FUN_901137ea` (menu display): clip limit = **min(table value, remaining card time)**, where remaining card time = `FUN_90088ff8` = (free − 4 MB) / (max_bps/8 + 512 + audio).
+- A special case (`state+0xc == 2`) caps at `0x2bf20` = 180 000 ms = 3 min.
+- `FUN_90113912` is the time-lapse estimator (interval/duration → frames → length ≥ 1 s; size via `FUN_90089086`). That's the only user of the size estimate.
+
+**Stock design:** every limit keeps a clip under 4 GB at the max bitrate (42 Mbps × 10 min ≈ 3.3 GB, 24 Mbps × 20 min ≈ 3.8 GB, LPCM audio 192 000 B/s included).
+
+### The MOV writer is 32-bit only
+
+- The firmware knows the fourcc `stco` (`0x900fddd8`, `0x900fe2bc`) but has **no `co64`**: no 64-bit chunk offsets.
+- `FUN_900fe7c0` writes the `mdat` header at file offset `0x18` as `u32 size = writer[0x39c] + 8`.
+- Running sizes `writer+0x39c` (mdat payload) and `writer+0x3a0` (file total) are only ever updated with plain 32-bit `+=` (`FUN_900fcd08`, `FUN_900fcf72`, `FUN_901261aa`, `FUN_900fcdec`, `FUN_900fcf00`, `FUN_900fd1c6`, `FUN_900fe8f0`). They are never compared against a limit.
+- `FUN_900feee8` (the only non-update reader of `+0x3a0`) is part of file creation, called from the movie-file open paths `FUN_902533f6` / `FUN_90253a82`.
+- **No 4 GB stop or split was found.** Nikon relies on the time table alone.
+
+### Consequence for the 64 Mbps patch
+
+- The time limits stay at 10 / 20 min.
+- 4 GiB is reached after ≈ **8 min 44 s** at 64 Mbps peak (8.19 MB/s), or ≈ 9 min 18 s at 60 Mbps average. VBR means simple scenes run longer.
+- A clip that crosses 4 GB will very likely produce a **broken MOV**:
+  - the 32-bit mdat size and `stco` offsets wrap
+  - on an exFAT SDXC card the data is written, but the index is wrong
+  - on FAT32 the write fails at 4 GB
+- **Safe:** ≤ ~8.5 min per HQ clip.
+- **Proposed follow-up (not applied):** set the 7 HQ slots in the length table to 8 min (`480000` = `0x00075300`). At 64 Mbps peak that's 3.93 GB, about 8 % under 4 GiB. Same data-only style as Nikon's own limits, and it makes the patch safe by construction.
+
+> **Correction (later the same day):** the "FAT32 write fails" branch above doesn't apply. The camera formats SDXC as **exFAT** (confirmed below). And the exFAT case is *worse* than "only the index wraps": the `moov` overwrites part of the clip. See the next section.
+
+---
+
+## 2026-11-30: feasibility study, files > 4 GB (`co64`) — read-only
+
+### Filesystem: the camera writes exFAT
+
+- **Empirical:** the user's 256 GB SanDisk Ultra (U1/A1), formatted in-camera, reads as `exfat 1.0`, label `NIKON D7200` (`lsblk -f`). The card currently holds only an empty `DCIM`, so there are no movie files to cross-check against yet.
+- **Code:**
+  - `FUN_9028ad94` validates an exFAT boot sector. It checks the jump `EB 76 90`, the name `"EXFAT   "` **byte by byte** (which is why no `EXFAT` string exists anywhere in the firmware), 64-bit `PartitionOffset`/`VolumeLength`, FAT offset/length, cluster heap/count, root cluster, the `0x16cc`-byte up-case table, the sector/cluster shifts, one FAT, drive `0x80`, and `55 AA`. That is the SD-Association standard layout.
+  - `FUN_900ae68e` is the exFAT boot-region checksum (rotate right, skipping bytes 106/107/112). It sits next to the second `"FAT32"` string (`0x900adfe4`), so the main FS module lives around `0x900ad000`–`0x900af000`.
+  - The other FAT code (`FUN_90040f64`, `FUN_900414ca`, labels at `0x90041390`) is a FAT12/16/32 format/BPB-parse path (cluster-count thresholds, FAT writing).
+- **Lesson:** a missing string is not proof. My first "FAT-only" conclusion was wrong.
+
+### File-I/O layer
+
+- **Write** `FUN_900f9058`: a buffered write cache feeding a writer task. It tracks the file position as **64 bits** (low/high words, 64-bit divide by block size), so sequential writes past 4 GiB are structurally possible.
+- **Seek** `FUN_900f918a`: sets the position to `{offset, 0}`, **high word forced to 0**.
+- **Seek wrapper** `FUN_9012635c(handle, offset, hi)`: fails unless `hi == 0`.
+- Net effect: **only the first 4 GiB is seekable**. Writing *sequentially* beyond it is plausible; whether the exFAT driver's own `DataLength` handling is 64-bit was not traced, but is likely.
+
+### MOV finalize order (`FUN_900fe80c`)
+
+1. `FUN_900fe7c0`: seek to `0x18`, write the `mdat` header `{u32 payload+8, 'mdat'}`.
+2. Build the `moov`: `FUN_900fe6ec`, `FUN_900fe526`, `FUN_900fdeba` (video trak tables: `stsc` = n·12+16, `stco` = n·4+16, 32-bit sizes), `FUN_900fd994`.
+3. **`FUN_900fd3d2`**: seek to **`0x18 + be32(mdat size)`**, then write every `moov` atom sequentially. Close via `FUN_900fd37c`.
+
+### Consequence for any clip over 4 GiB (applies to the current 64 Mbps patch)
+
+The 32-bit `mdat` size wraps, so the `moov` gets written at `0x18 + (size mod 2^32)`. That is **inside the clip's own video data**, overwriting a stretch of it. The `stco` offsets past 4 GiB are wrapped too.
+
+Result: a broken clip that also has part of its data destroyed. Other files and the filesystem should be unaffected.
+
+At 64 Mbps this starts after ≈ 8 min 44 s, so **the 8-minute cap matters** for long takes.
+
+### What true > 4 GB files (`co64`) would require — all new code
+
+1. Widen the two 32-bit counters (`writer+0x39c` mdat payload, `+0x3a0` running offset). Updated in ~8 functions (`FUN_900fcd08`, `FUN_900fcf72`, `FUN_901261aa`, `FUN_900fcdec`, `FUN_900fcf00`, `FUN_900fd1c6`, `FUN_900fe8f0`, `FUN_900fe97a`). `+0x3a4`/`+0x3a8` are in use, so they can't be widened in place: this is a context-layout change.
+2. `mdat` header → 64-bit `largesize` form (16 bytes). Only 8 bytes are reserved at `0x18` (data starts at `0x20`), so either reserve 8 more bytes at file creation (`wide` placeholder, which doesn't exist in this firmware) and shift the initial offset, or change the file layout.
+3. `stco` → `co64`: new fourcc, 8-byte entries, the entry-append code, the in-RAM index array capacity, and the `moov` size math (`FUN_900fdeba`, plus the audio-side `FUN_900fd994`).
+4. The finalize seek must become 64-bit (wrapper + seek impl), **or** finalize must be reordered to append the `moov` *before* patching the `mdat` header (that one seek is at `0x18`, which is fine).
+5. In-camera playback/browse: the MOV parser (`FUN_900fd260` etc.) is 32-bit. Such files would likely not play in-camera; robustness against `largesize`/`co64` is unverified.
+6. Needs free space in B for the new code, plus testing on the camera (a mistake shows up as crashed or broken recordings).
+
+**Verdict:** *possible in principle* (exFAT and the write cache aren't blockers), but it's a multi-function new-code project touching the live recording path. **Not feasible as a safe, small patch.** Automatic 4 GB file splitting would also be new code, in the record state machine, and likely at least as big.
+
+**Recommendation:** the 8-minute HQ cap (data only, 7 × 4 bytes in the length table).
+
+**Optional zero-risk verification:** record a short clip on *stock* firmware and inspect its atom layout read-only (expected: `ftyp` @0, `mdat` header @`0x18`, data @`0x20`, `moov` at the end with `stco`).
+
+---
+
+## 2026-11-30: co64 preparation (read-only deep dive, no files changed except this log)
+
+Scratch: `tmp/deep.py` (one-session pyghidra dumper: decomp + disassembly + callers/callees + range refs), queries `tmp/q-deep1..15.json`, outputs `tmp/deep1..15/`, `tmp/fsserver.dis`, `tmp/movinspect.py` (read-only atom walker), `tmp/ghidra-report-fourcc/`.
+
+### Stock clip from the user's camera (ground truth)
+`DVC_3936.MOV`, 1080p50 HQ, stock fw, stopped at the 10 min table limit (no split, as predicted). 2 638 035 294 B.
+- `ftyp` @0, 24 B: major `qt  `, minor `20070900`, compat `qt  `,`niko`.
+- `mdat` header @`0x18` (8 B, 32-bit size `0x9d36f9c0`), data @`0x20` (first `stco` entry = `0x20`).
+- `moov` directly after `mdat`, to EOF. One trak only (video; no audio trak, mic presumably off). `stco` 1251 entries, `stsc` 24 samples/chunk, `stsz` 30003 samples, `ctts`, `stss`.
+- `udta/NCDT` = `NCHD` + `NCTG` (tags) + `NCTH` (thumbnail JPEG) + `NCVW` (112 KB preview JPEG) + `NCDB`. No private frame index.
+- Bitrate: 2 637 625 792 B / 600.06 s = **35.2 Mbps** = the table's HQ average. Confirms the table is what the encoder uses.
+
+### NEW: the write cache flush is 32-bit (worse failure mode for > 4 GiB)
+`FUN_900f9374` (cache block → disk, called by the writer task `FUN_900f9248`): `mla r1, blk, blksize, start` (**32-bit**), then `FUN_90126322(fd, off32, SEEK_SET)` → `FUN_9013d09e` → `FUN_9024ffd4` (shim: passes `hi = 0`) → FS seek. The cache itself keeps a 64-bit position (`obj[0..1]`, 64-bit divide for the block index), but every flush seeks to `pos mod 2^32`.
+**Consequence for the current 64 Mbps patch:** data past 4 GiB is written over the *start of the same file* (ftyp + first minutes), and then the moov lands at `0x18 + wrapped size`. The file never grows past 4 GiB; the clip is destroyed, the filesystem stays consistent. The 8-minute cap (or co64 below) is mandatory before long HQ takes.
+
+### The filesystem stack below the camera's wrappers is fully 64-bit
+- Requests are messages (0xa0 B) to an FS task: `FUN_901ad192` read (0x80), `FUN_901ad1ba` write (0x100), `FUN_901ad234` **seek64** (0x400: fd, `r2:r3` = int64 offset, `[sp]` whence, `[sp+4]` int64* newpos; returns non-zero on success). Server loop (unanalysed by Ghidra) at `0x901aca02..` dispatches by bit: 0x400 → `0x9007f360` with `ldrd r2,r3,[req,#0x40]`.
+- `0x9007f360` → `FUN_902989e8` → `FUN_902988cc(..., large=1)`: large-file mode, limit `0x200_0000_0000` (2 TiB). (`FUN_902989a0` is the 4 GiB-limited variant; not on the camera's path.)
+- File object: size `+0x30/34`, position `+0x38/3c`, internal position `+0x40/44`, all 64-bit; write impl `FUN_902972f0` computes sectors from 64-bit positions.
+- exFAT entry set writer `FUN_90290730`: stream extension `0xC0` gets **`ValidDataLength` (+8) and `DataLength` (+0x18) as full 8 bytes** from file `+0x30..+0x37`; FirstCluster from `+0x48`; NoFatChain flag set when contiguous. Volume type byte `vol+0x3d == 4` = exFAT (`DAT_90298bb8 + vol*0x88`).
+- Close `FUN_9029867c`: for non-exFAT writes only the low 32 bits into the FAT 8.3 entry. **No 4 GiB guard was found for FAT32** → on an SDHC/FAT32 card a > 4 GiB file would corrupt the FS (truncated size, lost clusters). Any longer-clip patch must keep the stock-safe limit on FAT32.
+
+### Seeks in the MOV writer (complete)
+`FUN_9012635c` (32-bit wrapper, rejects hi≠0) → `FUN_900f918a` (cache seek, `strd off, #0` → hi forced 0). Only three callers: file creation `FUN_900fe874` (seek `0x20`), `FUN_900fe7c0` (seek `0x18`, mdat header), `FUN_900fd3d2` (seek `0x18 + be32(writer+0x1d)`, moov). **No seeks during recording** → at finalize the cache position = end of data `E`.
+
+### Writer struct facts used by the design
+- File head image in the struct: `+0x05` ftyp (24 B, built by `FUN_900fe892`), `+0x1d` mdat header `{be32 size, 'mdat'}`; i.e. `+0x05..+0x24` mirrors file bytes `0x00..0x1f`.
+- Atom headers are kept big-endian in the struct; parent sizes (`stbl`, `minf`, `mdia`, `trak`, `moov`) are **summed from the children's stored headers** at finalize → changing the `stco` header propagates automatically.
+- Video `stco`: header `+0x1fc` (12 B) + count `+0x208` + array ptr `+0x20c` (array of BE u32 = running offset `writer+0x3a0` at chunk time, wraps). Audio `stco`: `+0x378` / `+0x384` / `+0x388`. Same layout.
+- Header build sites: video `0x900fe0d6`, audio `0x900fdb5c` (`bl FUN_9016f982` = memcpy(dst=hdr, sp, 12)).
+- Emit sites in `FUN_900fd3d2`: video `0x900fd6b8 movs r3,#0` / `0x900fd6ba bl FUN_90126332(h, arr, size-16, 0)`; audio `0x900fd946` / `0x900fd948`; `r6` = header pointer at both.
+- Fixed array capacities inside the 0x3ed800-byte struct (`FUN_900fe97a`): sample table 108 000 entries (= 30 min at 60p), `ctts` 216 000 u32, video chunk offsets 18 000, audio chunk offsets 16 891 → raising HQ limits up to 29:59 fits the existing arrays (Normal quality already uses up to 29:59).
+
+### In-camera reader (playback / thumbnails)
+- Only the writer module uses MOV fourccs; the reader `FUN_900fc81e` (+ helpers `0x900fb440..0x900fc81e`, 32-bit stream API `FUN_90125ce2`/`FUN_90125e18`) compares *negated* constants (`ftyp`/`mdat`/`moov`), so plain fourcc scans miss it.
+- `FUN_900fc664` (ftyp check) reads major, minor, compat1, compat2 and **requires compat2 == `niko`**, else error 6. `FUN_900fc57a` caps the moov read at `0x3ef704` B.
+- `FUN_900fd260` (udta in-place updater) walks top-level atoms; unknown type → error 6, size 0 handled; no endless loop on a largesize header.
+
+### Code cave
+- `0x90274cf8..0x90278000`: 13 064 zero bytes = alignment padding before the 16 KB-aligned L1 page table at `0x90278000` (TTBR set in the reset path, `mcr p15,0,r0,c2,c0,0` at `0x9027321c`).
+- L1 table: VA `0x90000000-0x91ffffff` = section, identity, cached, **XN=0, AP=privileged RO** → executable, never written at runtime. Same 1 MB section as live code (`0x902xxxxx`).
+- No references into the gap (Ghidra refs = 0; the 5 raw "pointer" hits are Thumb instruction bytes). Proposed use: `0x90275000..0x90278000` (12 KB, 0x308 B margin after the preceding pointer table).
+- Other zero runs (`0x9032c4bc` 47 KB etc.) sit inside data blobs → not used.
+
+### co64 design v1 (NOT built, awaiting go)
+Goal: clips < 4 GiB byte-identical to stock; clips ≥ 4 GiB valid QuickTime on exFAT; FAT32 stays capped.
+- **Large-file head** (only when `E ≥ 2^32`): bytes `0x00..0x1f` = `00000010 'ftyp' 'qt  ' 20070900` + `00000001 'mdat' be64(E-0x10)`. Data stays at `0x20`, so chunk-offset values are unchanged. Side effect: the camera's reader rejects it at the ftyp/`niko` check (error 6, same path as any foreign MOV); a > 4 GiB file can't be read with its 32-bit reader anyway.
+- **co64 per track** iff its u32 offset array has a descent (exactly ⇔ some true offset ≥ 2^32, since offsets are monotonic with gaps ≪ 4 GiB). Expansion: `hi += (v < prev)`.
+- Patch points (all `bl`/small rewrites into the cave):
+  1. `0x900f9380..0x900f9391` (18 B) → `mov r0,r5; mov r1,r4; bl flush_seek64; nop×5`. `flush_seek64` = `umull` idx·bs + start → `FUN_901ad234(fd, off64, SEEK_SET, &res)`.
+  2. `0x900fe7c0` → `b.w mdat_hdr`: `E = cache_tell64(h)`; if `E < 2^32` replay the 2 overwritten instructions and branch back to `0x900fe7c4` (stock path); else build the 32-byte large head in `writer+0x05`, seek 0, write 32 B.
+  3. `0x900fd3ea bl FUN_9012635c` → `bl moov_seek`: if `writer+0x15` holds `{1,'mdat'}` → `cache_seek64(h, 0x10 + be64(writer+0x1d))`, else tail-call the stock wrapper. (`r4` = writer, callee-saved.)
+  4. `0x900fe0d6`, `0x900fdb5c` → `bl offs_hdr` (memcpy, then if descent: size = n·8+16, fourcc `co64`).
+  5. `0x900fd6b8`/`0x900fd946` `movs r3,#0` → `mov r3,r6`; `0x900fd6ba`/`0x900fd948` → `bl offs_emit` (co64: expand entries in a stack buffer and write in batches; else tail-call `FUN_90126332(h, arr, len, 0)`).
+  6. Clip length: `FUN_90111936` / per-card loop in `FUN_901119b4` (`param+0x24` = destination slot; per-card free space at `+8` and `+0x10`) → exFAT destination: up to 29:59; FAT32: stock-safe (≤ 8 min for the 64 Mbps HQ modes). **Open:** slot → FS volume → `vol+0x3d` mapping.
+- New cave helpers: `cache_tell64`, `cache_seek64` (clones of `FUN_900f918a` logic incl. lock `FUN_90126448`/`FUN_90126458`, slot lookup `FUN_900f8fb8`, flush `FUN_900f92cc`, error byte `+0x24`). Estimated 0.5–1 KB Thumb-2.
+- Tooling available: `llvm-mc` (thumb target), `llvm-objcopy`, `llvm-objdump`, capstone; `nkfw.py build` already supports arbitrary B byte changes with orig-byte checks.
+
+### Open items before implementation
+1. Destination slot → FS volume index → `vol+0x3d` (FAT32 guard).
+2. Confirm nothing else reads `writer+0x05..+0x24` after `FUN_900fe7c0` (only `FUN_900fd3d2` known).
+3. In-camera delete of a > 4 GiB file (FS core looks 64-bit; verify or test + `fsck.exfat -n`).
+4. USB/PTP transfer: 32-bit offsets/sizes (`FUN_901c2fe2`) → big files via card reader only.
+5. Camera behaviour on reader error 6 for a movie (expected: error icon / no thumbnail, as for foreign MOVs) → test.
+
+## 2026-11-30: 64 Mbps patch on the camera + FAT32 guard (open item 1 resolved)
+
+### Field result
+- User flashed `fw/out/d7200-0104-hq64mbps/D7200_0104.bin` (sha256 `1299ab8a…d250`): **works, no issues reported**.
+- Test clip `DVC_3938.MOV` (1080p50 HQ, 41.28 s, 310 706 839 B), measured read-only with ffprobe packet sizes:
+  - H.264 High@L4.2, video track only (no audio track, as in `DVC_3936`).
+  - Average **60.2 Mbps** (= table avg 60). Highest 1 s window 69.6 Mbps, 5 s 64.6, 10 s 62.9 Mbps.
+  - The 70–80 Mbps the user saw in VLC are these 1 s peaks around keyframes. The long-term average stays at 60.
+- Card: SanDisk Ultra SDXC 256 GB (238 GiB), exFAT, KDiskMark sequential write about 28.4 MB/s, i.e. 3.5× what 64 Mbps needs (8.2 MB/s).
+
+### Slot → drive name → FS volume → FS type
+- **Per-slot device table** at `0x902cccd8`, 0x28-byte records. `FUN_90129e30(slot)` returns the name:
+  - slot 0 → `"A:"` (`0x910baea9`, flags 0x1)
+  - slot 1 → `"B:"` (`0x910baeac`, flags 0x101)
+- **Mount**:
+  - `0x9012a2f4` loops over slots by the mode byte at `[0x1012b830+4]`: 0 → slot 0, 1 → slot 1, 4 → both.
+  - For each slot it calls `FUN_90129e5a(slot)`, which sends FS attach request 0x4 = `FUN_901ad0f2(name, dev, ops)`.
+  - That reaches FS core attach `FUN_9028b9e0`, which gives the name to the first free (or same-name) volume via strcpy to `vol+0xc`.
+  - So **volume index depends on attach order and is not the slot**: look the volume up by name, as `FUN_90294e80(name)` does.
+- **FS volume table** at `0x103ffee0`: exactly 2 × 0x88 bytes. FS init clears 0x110 bytes; a literal points at the table end, `0x103ffff0`.
+  - `+0xc`: name (`"A:"` / `"B:"`; the path splitter `0x90294ed0` keeps the `:`).
+  - `+0x38`: state. Mount `FUN_9028ac84` sets 1 = mounted; unmount `FUN_9028c790` clears it.
+  - `+0x3d`: FS type. **1 FAT12, 2 FAT16, 3 FAT32, 4 exFAT** (stores at `0x9028b464`, `0x9028b474`, `0x9028b5e4`, `0x9028bce4`).
+- **Movie side**:
+  - `FUN_90111b84` (10 callers, all in the movie module `0x9011xxxx`) fills per-card free bytes for the clip-limit struct.
+  - Its loop counter `r6` = slot 0, 1. Per slot: `FUN_9014ee6a(slot, info)`; if state 1, free bytes = `FUN_901b4024(info, 0)`. The call is `bl` at `0x90111c1c`, after `movs r1,#0` at `0x90111c18`. **`r6` == slot at that call.**
+  - The result goes to `+0` / `+8` of the struct it's given. Callers pass `struct+8`, so it becomes the clip-limit struct's `+8` / `+0x10`, used by:
+    - `FUN_901119b4`: clip limit = min(table, card time)
+    - `FUN_901137ea`: menu remaining time
+    - recording start, which copies the destination card's free space into the recording context
+- **Same slot numbering**: `FUN_9014ee6a(slot)` uses media handle `0x100a4610[slot]`; mount uses device table `[slot]`. Both count 0 = first slot.
+  - Not proven byte-for-byte: the writer of the handle array wasn't traced.
+  - Confidence **high**. Test with mixed cards: FAT32 in one slot, exFAT in the other.
+
+### FAT32 guard design (replaces design v1 item 6)
+- **Patch**: `0x90111c18` `movs r1,#0` (`0021`) → `mov r1,r6` (`3146`); `0x90111c1c` `bl FUN_901b4024` → `bl movie_free_guard`.
+- **Cave `movie_free_guard(info, slot)`**: `r = FUN_901b4024(info, 0)`; unless the volume named `devtab[slot].name` has `+0x38 == 1` and `+0x3d == 4`, set `r = min(r, CAP)`. Returns u64 in r0:r1 and preserves r4–r11.
+- **Fail-safe**: unknown name, unmounted volume or a race → cap.
+- **Reading the FS table from the movie task**: done without the FS lock. The fields change only at mount/unmount, and a stale read errs toward the cap.
+- **Mode-exact**: card time = (CAP − 4 MiB) / (max_bps/8 + 512 + audio B/s) − 2 s (`FUN_90088ff8`), so every mode gets its own 4 GiB-safe limit. The remaining-time display shows the cap too.
+- **CAP = `0xF0000000` (3.75 GiB)**:
+  - 64 Mbps HQ: 488 s (8:08) with LPCM audio, 500 s (8:20) without.
+  - Real file at the measured 60.2 Mbps ≈ 3.8 GB; at a sustained 64 Mbps ≈ 4.0 GB. Both are under 4 GiB (4.29 GB).
+- **No stock mode gets shorter on FAT32.** The largest stock clip, 24 Mbps × 20 min ≈ 3.8 GB, gives a card time of 1258 s > 1200 s.
+- **Without co64**, the same hook with the type check skipped would be a mode-exact replacement for the 8-minute table edit. It needs cave code, though, so the data-only table edit stays the interim choice.
+
+## 2026-11-30: co64 step 2, cave code + build tooling (built as a spec only, no package)
+
+### Files
+- `tools/cave/d7200_0104_co64.S`: Thumb-2 source. It holds the 9 patch sites (SITE lines carry the address, length, expected orig bytes, the enclosing stock function, and why) and the cave routines `flush_seek64`, `cache_obj`, `cache_tell64`, `cache_seek64`, `mdat_hdr`, `moov_seek`, `offs_hdr`, `offs_emit` and `movie_free_guard`.
+- `tools/cave/mkspec.py`: assembles, checks, writes the listing `tmp/cave-build/co64.lst` and the spec. `--check-only` runs the checks without writing anything.
+- `tools/patches/D7200_0104_hq64_co64.json`: the HQ64 changes (unchanged), plus 10 co64 changes: 9 sites and the cave. **No clip-length table change**: the cap8 table edit is not included, so the stock HQ limits stay (10 min for 1080p 59.94/50, 20 min for the other 1080p and 720p HQ modes). FAT32 safety comes from the guard.
+
+### No linker needed
+`ld.lld` isn't installed. The source uses one `.text` section that stands for the whole B block (offset = B offset, `.org` to each site, then the cave). Firmware functions are `.set` relative to the section start, so `llvm-mc` resolves every `bl`/`b.w` itself: the object has **0 relocations**. `llvm-objcopy -O binary` gives a flat image, and mkspec takes only the site and cave ranges from it.
+
+### Result
+- Cave code: `0x90275000..0x9027532e`, **814 B of 12 288 (6.6 %)**.
+- The stock bytes there are all zero. Overflowing the cave is an assembler error (`.org CAVE_HI`).
+
+### mkspec checks, all PASS
+- B from `fw/orig` equals the B in `fw/dec`.
+- 12 firmware functions are each confirmed by a stock `bl`/`b.w` "witness".
+- Each site's address, length and orig bytes match the firmware.
+- 497 stock branches were swept in the sites' functions: none lands inside a patched range, and none targets a site start.
+- All new code decodes completely.
+- Branch targets are only cave instruction starts, the confirmed firmware functions, or `MDAT_RESUME` (= end of the mdat site).
+- No literal loads, `blx`, or computed jumps.
+- Every site target is a `.thumb_func` with the Thumb bit set.
+- `replay_mdat` equals the 4 replaced bytes.
+- Negative tests: 8 deliberate breakages are each caught (wrong orig, bad `bl` target, literal pool, overlong site, cave overflow, `blx`, wrong replay, wrong witness).
+
+### Dry run (in memory, nothing written)
+- `nkfw.build(fw/orig/D7200_0104.bin, spec)`: all gates PASS. A and `_wma` are byte-identical. 853 bytes and the B CRC (`c8cc` → `77d7`) differ.
+- Would-be sha256 `5ceb5d4f924a39a08f30cb65e65671c93907feaea31c1a8528c124a4d4316a82`.
+- `nkfw.py selftest`: ALL PASS (the new spec is SKIPped at gate 5, since it has no `expected_sha256`).
+
+### Implementation choices on top of design v1
+- **`mdat_hdr` seek 0:** uses the stock 32-bit wrapper (offset 0 fits).
+- **`cache_tell64`:** if the lookup fails, it returns 0 → stock path.
+- **`offs_emit`:** writes in batches of 32 entries from the stack. That's 296 B of stack extra over the stock call, which itself only goes through the cache write.
+- **Entry loads:** `offs_hdr`/`offs_emit` read entries byte by byte, so they work at any alignment.
+- **`movie_free_guard`:** gets the drive name from `FUN_90129e30(slot)` and inlines the 2-volume name compare. It does not call FS-core `FUN_90294e80`, which is ARM code.
+- **Instructions:** `umull`, `clz`, `rev`, `ldrd`/`strd`, `movw`/`movt` and IT, all base Thumb-2 (ARMv7). Not checked whether stock code itself uses `clz`/`rev`/`umull`.
+
+### New read-only finding: the udta in-place updater
+- `FUN_900fd260` is reached only via `FUN_90253dfc` ← `FUN_900eef8c` ← `FUN_900eee90`.
+- `FUN_900eef8c` opens a path taken from a RAM buffer (`0x1038ae00`), with parameters from `0x100bd920+0xc..0x14`, so it is request-driven.
+- Not traced: whether it runs automatically after recording. On a > 4 GiB file it should stop with error 6 at the atom walk.
+- Camera test: after a > 4 GiB clip, there should be no error message, and the file should be intact under ffprobe/movinspect.
+
+### Still open
+- Design open item 2 (nothing else reads `writer+0x05..+0x24` after `FUN_900fe7c0`).
+- Open items 3–5 from the co64 list.
+- Camera test of everything.
+- Scratch tool: `tmp/thumbdis.py` (renamed from `tmp/dis.py`, which shadowed Python's stdlib `dis` and broke `tmp/deep.py`).
+
+## 2026-11-30: menu titles " :3" (English + German), built, not flashed
+
+### UI string storage (read-only analysis)
+- **Pointer arrays** at B+`0xb05878`, 36 languages each, registered at init by `0x901a8da6` into RAM `0x101b6bf0`:
+  - tables `0xb05878`
+  - texts `0xb05908`
+  - attrs `0xb05998`
+- **Per-language layout:** a u32 offset table (2014 entries = 2013 strings + end), then UTF-16LE text with **no NULs** (length = next offset − offset), then a 2014-byte attribute array.
+- **No room to grow in place:** the languages are packed back to back up to the pointer arrays.
+- **Language index:** 0 Japanese, 1 English, 2 German, 3 French, ... 34 Arabic, 35 Persian.
+- **Getter** `FUN_90130304(lang, id, &ptr, &len)`:
+  - Clamps `id` via `FUN_90130028`, returns a pointer into ROM and a byte length.
+  - Callers: `FUN_90114dd0` (text-draw descriptor builder) and `0x90114cac`.
+  - Only the `0x90130xxx` module reads the string globals.
+- **Menu-title IDs:** 267 PLAYBACK, 493 CUSTOM SETTING, 701 SETUP, 820 RETOUCH, 836 RECENT SETTINGS, 837 MY MENU, 1385 PHOTO SHOOTING, 1386 MOVIE SHOOTING.
+- **Space for all 36 languages:** title + " :3" in every language would need ~10.3 KB. It fits in the cave next to co64, but the owner chose English + German only.
+
+### Build
+- **Source:** `tools/cave/d7200_0104_titles.S`. Strings generated from the firmware by `tmp/gen_titles.py`.
+- **Hook:** `pop.w {r0-r8,pc}` at `0x9013033c` becomes `b.w title_hook`. The hook does a (id, lang) table lookup, replaces `*ptr`/`*len`, then the same `pop`.
+- **Cave use:** `0x90277000..0x902772c0` (704 B). Combinable with co64 (`0x90275000..0x9027532e`).
+- **`mkspec.py` generalised:**
+  - optional `cave_data` region, with an `adr` target check
+  - `MDAT_RESUME` check only if the symbol exists
+  - spec name and notes from `@ spec-name:` / `@ spec-notes:` lines
+  - the co64 spec regenerates byte-identically
+- **Spec:** `tools/patches/D7200_0104_hq64_titles.json` (HQ64 + titles).
+- **Output:** `fw/out/d7200-0104-hq64-titles/` (sha256 `ac93c798…34c4`), with `diff-report.md` and `README.md`.
+- **Checks:** all gates and `selftest` PASS. Compared with the flashed HQ64: 407 B differ (site 4, cave 401, CRC 2). All 16 strings equal stock + " :3".
+- **Open:** not traced whether the title bar fetches through this getter (confidence about 75 %). The same IDs may also appear outside the title bar.
+
+---
+
+## 2026-11-30: 8-minute-cap build (HQ64 + cap), built, not flashed
+
+- **Spec:** `tools/patches/D7200_0104_hq64_cap8.json` = the 7 HQ64 changes (copied unchanged) + the 7 HQ slots of the clip-length table (B+`0x2ddd98`, step 8) set to `480000` ms (`00530700`). Orig bytes: `c0270900` (slots 0, 2) / `804f1200` (slots 4–12).
+- **Output:** `fw/out/d7200-0104-hq64-cap8/D7200_0104.bin`, SHA256 `3f28b35f…2816`, B CRC `c22d`. It has `diff-report.md` and `README.md` (confidence + test plan).
+- **Gates:**
+  - selftest ALL PASS
+  - every build check passed
+  - 69 bytes differ from stock
+- **Compared with the flashed HQ64 build:** exactly 21 table bytes + 2 CRC bytes differ, so the 64 Mbps part is byte-identical.
+- **Independent byte scan:** exactly 1 pointer into the table (the literal at `0x90111d9c`) and no MOVW/MOVT pair. This agrees with Ghidra.
+- **Margin:** worst case per the firmware formula is (8 000 000 + 512 + 192 000 B/s) × 480 s = 3.93 GB, 8.4 % under 4 GiB. Break-even is a 70.0 Mbps video average over the full 8 min; the measured worst 1 s window is 69.6 Mbps and the worst 10 s window is 62.9 Mbps.
+- **Status:** ready for human review. Camera test: the display shows 8 min in HQ, the camera stops by itself at 8:00, and the file is < 4 GiB and plays.
+
+## 2026-11-30: every recording-length limit (read-only deep dive)
+
+### Correction: stock already stops cleanly just under 4 GiB (the "4 GiB trap" was wrong)
+- **Live recording:** `FUN_90253fc8` builds the writer config. `config[7]` = **min(destination free bytes (u64 `req+8`), `0xFBFFFFFF`)** (`mvn r6,#0x4000000` at `0x90253ffc` / `0x90254010`). It becomes `writer+0x398`.
+- **Every append checks it** (`FUN_9016faa2`, called by live video `FUN_901261aa`, audio `FUN_900fcd08`, edit `FUN_900fcf72`, `FUN_900fcf00`, `FUN_900fcdec`). It returns 1 ("full") if `writer+0x3a0` (u32 estimate of the final file size: data + headers + index growth) + the next write > the limit. A byte scan for `#0x398` loads and stores finds no other reader.
+- **Live recorder reaction:** `0x900fafd4` `cmp r0,#1` → `0x900faff8` posts event `0xa`, a clean stop separate from I/O error 5. This is also the card-full mechanism.
+- **Camera-confirmed** (HQ64 firmware, 1080p50 HQ, max-noise scene): `DVC_3942.MOV` = **4 227 856 949 B** (`0xFBFFFA35`, 1 482 B under the cap), 562.46 s (9:22), valid `moov` (28 123 samples, 1 172 chunks), 60.1 Mbps average. So the 32-bit flush wrap never happens in stock.
+  - The 8-minute cap build (`d7200-0104-hq64-cap8`) is not needed for safety.
+  - The "keep HQ takes under 8 min" advice was unnecessary.
+- **In-camera edit/trim path:** `0x9016ecb0` uses min(free, `0xFFFFFFFF`) (`umull` + clamp) → `FUN_902547b6` → ctx `0x100bda14+0x14` → `FUN_90253a82(.., limit)`.
+- **Record path:** `FUN_9008a0e6` opens the movie by the path at `0x1038bac0` (`FUN_9024ff1c` → FS open, debug string `## Path = %s`), then `FUN_9008a3c4` builds the request (`req+8` = free u64 from ctx `0x1038baa8`), then `FUN_902533f6` → `FUN_90253fc8`.
+
+### Per-clip index arrays (writer struct `0x3ed800` B, `FUN_900fe97a`); **no bounds checks** in `FUN_9016fdca` / `FUN_900fca18` / `FUN_9016face`
+
+| Struct ptr | Atom | Capacity | Grows |
+|---|---|---|---|
+| `+0x1f8` | video `stsz` | 108 000 u32 | 1 per frame (**binding**) |
+| `+0x220` | video `ctts` | 108 000 × 8 B | ≤ 1 per frame (0.67 measured) |
+| `+0x1cc` | video `stts` | 108 000 × 8 B | per duration change (1) |
+| `+0x234` | video `stss` | 18 000 | 1 per keyframe (GOP 24 at 50p) |
+| `+0x20c` | video `stco` | 18 000 | 1 per chunk (24 frames at 50p) |
+| `+0x1e0` | video `stsc` | 3 × 12 B | per frames-per-chunk change (2) |
+| `+0x388` / `+0x35c` | audio `stco` / `stsc` | 16 891 each | ~1 per chunk |
+| `+0x348` / `+0x374` | audio `stts` / `stsz` | 84 459 | few / unused (LPCM constant size) |
+
+**Hard per-clip limit = 108 000 video frames** (overflow corrupts the next array silently):
+- 59.94p: 30:01, which is why Nikon uses 29:59
+- 50p: 36:00
+- 29.97p: 60:03
+- 25p: 72:00
+- 23.976p: 75:04
+
+**Other limits, none binding:**
+- the clip-length table (u32 ms)
+- durations (u32 at timescale 50 000 / 60 000 → 19.9 h)
+- the reader's moov cap `0x3ef704` (moov ~1.5 MB at 108 000 frames)
+- not checked: the remaining-time display above 59:59
+
+Measured on DVC_3941 (30.66 s) / DVC_3942: 24 frames per chunk, 1 keyframe per chunk, `ctts` 0.67 entries per frame, `stts` 1, `stsc` 2.
+
+## 2026-11-30: co64 v2 + long HQ clips + titles, combined build (not flashed)
+
+### Source changes (`tools/cave/d7200_0104_co64.S`, owner's go: "do 1 and 2")
+- **Size limit on exFAT:**
+  - **Site `limit`** `0x90254010` (`mvn r1,#0x4000000` → `bl big_limit`). When free > `0xFBFFFFFF`, `free_hi != 0`, the movie path at `0x1038bac0` starts with `<letter>:`, and the volume of that exact name is mounted (`+0x38 == 1`) and exFAT (`+0x3d == 4`): limit = `0xFC000000 | (free >> 22)` (tagged, 4 MiB units). Otherwise: stock cap.
+  - **Site `sizechk`** `0x9016faa2` (`cbz; ldr.w r2,[r0,#0x398]` → `b.w size_check`; `resume_sizechk` = `0x9016faa8`). For a tagged limit (≥ `0xFC000000`, ≠ `0xFFFFFFFF`): estimate = 64-bit cache position + u32(`+0x3a0` − `+0x39c`) + n. It is full if that is above `(limit & 0x3FFFFFF) << 22`, and a failed cache lookup counts as full. Everything else goes to the stock code.
+  - **Known corner:** an edit/trim with free exactly in `0xFC000000..0xFFFFFFFE` would read as tagged. That's harmless (the trim output ≤ its source).
+- **HQ clip-length table** (7 data sites, B+`0x2ddd98`): 59.94p 29:59, 50p 35:50, 29.97p 59:50, 25p 71:50, 23.976p 74:50 (720p 59.94/50: 29:59 / 35:50). The `CLIPMS` macro refuses at assembly time anything above `FRAME_MAX` = 107 850 frames (negative-tested).
+- **Cave:** co64 cave end is now `0x90277000` (1 002 B used at `0x90275000`). `MDAT_RESUME` was renamed `resume_mdat`.
+- **`mkspec.py` changes:**
+  - `DSITE` data sites: checked but not decoded
+  - generic `resume_<site>` targets, checked to equal the site end
+  - cave-overlap test is a real interval test
+  - the titles spec regenerates byte-identically
+
+### Specs and build
+- **`tools/patches/D7200_0104_hq64_co64.json`:** HQ64 + co64 v2 (19 changes). Dry run: all gates PASS.
+- **`tools/patches/D7200_0104_hq64_co64_titles.json`:** the co64 spec + titles (`mkspec.py --src titles.S --base-spec <co64 spec>`).
+- **Output:** **`fw/out/d7200-0104-co64-titles/`**, SHA256 `ff13914247a523417861152bfcab103b10f109dc17f0509f543ef35660fd4b20`, with `diff-report.md` and `README.md` (test plan).
+  - All gates and `selftest` PASS.
+  - Compared with the flashed HQ64: 1 424 B differ (cave 1 338, sites/table 84, CRC 2).
+
+### Emulator test (`tmp/emutest.py` + `tmp/ucshim.py`, ctypes over `libunicorn.so.2`; no Python bindings installed)
+- **Setup:** loads the B block of the **built package**. Locks, FS seek64, cache write/flush, seek32 and card free bytes are stubbed; everything else is real code, including the stock code resumed into.
+- **Result: 45/45 PASS:**
+  - `big_limit` (9 cases: exFAT/FAT32/unmounted/B:/no drive/unknown drive/clamp)
+  - `FUN_90253fc8` end to end (3)
+  - `FUN_9016faa2` via the site (9: tagged fits / exact / +1 byte, wrapped counters, missing cache, stock full/fits, `0xFFFFFFFF`, NULL)
+  - `movie_free_guard` (6)
+  - `flush_seek64` (64-bit offset, whence)
+  - `FUN_900fe7c0` via the site (large head written to struct + file, stock path, NULL)
+  - `moov_seek` (64-bit seek, stock tail call)
+  - `offs_hdr`/`offs_emit` (150 chunks across 4 and 8 GiB → exact 64-bit offsets in 5 batches; stco stays stock)
+  - the title hook via the real `FUN_90130304` (EN/DE titles, a non-title, French, a clamped id)
+- **Sanity check:** run against the HQ64+titles build (no co64 code), it crashes at `big_limit` as expected.
+
+### Still open
+- Camera test of `d7200-0104-co64-titles` (README order: short clip, long exFAT clip past 9:22, in-camera playback + delete + `fsck.exfat -n`, FAT32 card, mixed slots, titles).
+- Open items 2–5 from the co64 list; the udta updater trigger; the remaining-time display above 59:59.
+- Optional:
+  - Normal-quality limits (same frame rule)
+  - titles in more languages
+  - auto-split at the frame limit (big new feature; needs free RAM for a second writer state or a buffered close/reopen)
+
+## 2026-11-30: Normal-quality limits, pinning, housekeeping
+
+- **Camera, owner report:** on `d7200-0104-co64-titles` the remaining time shows **71m50s at 25p HQ**, so the raised table is in effect. A 60p HQ take to 29:59 was in progress.
+- **Full clip-length table** (one `DSITE cliplen`, 120 B, all 30 slots, High and Normal): every slot just under the 108 000-frame limit for its rate:
+  - 59.94p: 29:59
+  - 50p: 35:50
+  - 29.97p: 59:50
+  - 25p: 71:50
+  - 23.976p: 74:50
+  - Slots for modes the D7200 doesn't offer get the same rule.
+  - The 7 HQ values are unchanged from the flashed build.
+- **Build** `fw/out/d7200-0104-co64-titles-normal/` (SHA256 `120e0a2c5e6fdbb4b9c3857ff28406839e039467f8029b97e1ada641c74a2b48`): differs from the flashed `co64-titles` only in the table + CRC (62 B). All gates PASS; `tmp/emutest.py` 45/45 PASS.
+- **Pinned specs** (`expected_sha256`; `selftest` gate 5 now rebuilds all 7 D7200 specs, ALL PASS): `hq64`, `hq64_cap8`, `hq64_titles`, `hq64_co64` (dry-run `e8eb2ebb…`), `hq64_co64_titles` (on camera), `hq64_co64_normal` (dry-run `4230f128…`), `hq64_co64_normal_titles`.
+- **`mkspec.py`:** `--out` is required and it refuses to overwrite a pinned spec. Data sites are listed per u32.
+- **Archive:** the on-camera co64 source is `tools/cave/archive/d7200_0104_co64_v2a.S` (sha256 `2717c965…`, as recorded in its spec).
+- **Obsolete:** `fw/out/d7200-0104-hq64-cap8/` is marked obsolete in its README (stock already stops at the 4 GiB cap).
+- **Deleted:** `hs_err_pid39207.log` (the old Ghidra JVM crash log).
+- **Handover:** `notes/handover.md` rewritten for this state.
+
+## 2026-11-30: co64 write fix + index layout (1.89× longer clips), two builds, not flashed
+
+### Bug: broken co64 table on the flashed `co64-titles` (camera-confirmed)
+- **Clip:** `DVC_3944.MOV`, 29:59 at 1080p59.94 HQ, no audio, 12.6 GiB. mpv/VLC refuse it.
+  - The head (16 B `ftyp`, 64-bit `mdat`), `stsz`, `stsc`, `ctts` and `stss` are correct.
+  - 3 584 of the 3 595 `co64` entries are junk; only the last 11 are right.
+  - The data is intact: offsets rebuilt from `stsz`/`stsc` end exactly at `moov`, 3 728/3 728 sampled frames are valid NAL chains, and 124/124 sampled `stss` frames are IDR.
+- **Cause:** `offs_emit` wrote 256 B batches (`CO64_BATCH` 32 × 8 B) from a stack buffer.
+  - The copy into the write cache (`FUN_90126332` → `FUN_900f9058` → `FUN_900f92e6` → `FUN_9012640e` → `FUN_9013d058`) does `len ≤ 0xff` by CPU memcpy (`FUN_9015e390`), and anything larger with a DMA copy `FUN_902549f4`.
+    - The DMA copy uses descriptor callback `0x902549d9`, ID `0x08040085`, start `FUN_901b3416`, waits on the event flag at `0x100bdac4`, and CPU-copies the tail under 32 B.
+    - It does **no D-cache clean**.
+  - MMU L1 at `0x90278000`: VA `0x10000000–0x11ffffff` is TEX=4 C=0 B=1 (inner write-back, where the stack lives). `0x12000000–0x4fffffff` is non-cacheable. So the DMA copy read stale RAM.
+- **Evidence:**
+  - The junk is batch-identical (113 batches collapse into 5 distinct snapshots).
+  - The DMA routine's return addresses (`0x902549d9`, `0x90254a81`) appear inside it.
+  - The 88 B last batch (CPU path) is correct.
+  - Stock never hits this, because its big writes come from the uncached writer struct.
+  - Clips under 4 GiB (`stco`, tail-called stock write) are unaffected.
+- **Why the emulator missed it:** it stubs `FUN_90126332` with a synchronous copy.
+- **Fix (v2b):** `CO64_BATCH` 16 (128 B, CPU path); the stack frame goes from 296 B to 168 B.
+  - An assembler `.error` now refuses batch × 8 > 0xff.
+  - `tmp/emutest.py` now FAILS any `offs_emit` write over 0xff B. Verified: the old `co64-titles-normal` fails it, v2b passes (47/47).
+  - Source archived as `tools/cave/archive/d7200_0104_co64_v2b.S` (sha256 `cdfa1020…77c6`).
+
+### Index layout (read-only dig for "use the 4 MB better")
+- **`FUN_900fe97a` layout:** it memsets the 0x3ed800 B struct and sets every list pointer from 11 literals at `0x900fecb4..0x900fecdc`:
+  - `b4` video `stss` (+0x234), `b8` video `stsd` (+0x1b8), `bc` misc (+0x410, then +0x418/+0x2e4/+0x318/[+0x318]+0xc at +0x40/+0x80/+0x94/+0xa4)
+  - `c0` audio `stts` (+0x348), `c4` audio `stsc` (+0x35c), `c8` audio `stco` (+0x388), `cc` audio `stsz` (+0x374), `d0` audio `stsd` (+0x334)
+  - `d4` video `stsc` (+0x1e0; video `stsz` +0x1f8 = `d4`+0x24), `d8` video `stco` (+0x20c), `dc` `ctts` (+0x220)
+  - Video `stts` (+0x1cc) is fixed at `+0x858` (`add` immediate).
+  - The struct size `0x3ed800` (literal `0x900fecb0`) is unchanged.
+- **Nothing else assumes the layout:**
+  - The 11 offsets occur only in that pool (aligned-word and `movw` scans of B).
+  - Every writer-module store to the pointer slots is inside `FUN_900fe97a` (`0x900fee16..0x900feece`).
+  - Other `str` hits at the same offsets (`0x900fc8b0` reader ctx, `0x90250f86`, `0x9025f46e…`, `0x90126a92`, `0x90251150`) are different structs.
+  - The `108000` literal at `0x9013cdb0` sits in an unrelated value table (6000, 19800, 40500, 108000, 216000…). The `18000` `movw`s at `0x9021c17a…` are an ISO-style value table.
+- **Growth per list** (no bounds checks anywhere):
+  - **Video `stts`:** 1 entry. `FUN_9016fdca` adds an entry only when the duration changes; live `FUN_901261aa` passes `writer+0x3bc`, a per-writer constant.
+  - **Audio `stts`:** 1 entry. `FUN_900fca18` likewise, with `writer+0x3c0`.
+  - **Audio `stsz`:** no table on the PCM path. The live call at `0x900fafa0` (audio type 2) passes constant size 4, so `FUN_900fca18` only sets the `sample_size` field.
+    - Types 1/3 (`0x900fafc4`, sizes array at buf+0x23fd8) would fill a table, one entry per packet. Nikon's 84 459 = 46.875/s × 1801.8 s fits 1024-sample compressed packets: shared code; the D7200 is LPCM only.
+    - The type comes from a mailbox message (`[sp+0x48]` in the recorder at `0x900fadc0`), not traced.
+  - **Audio `stco` / `stsc`:** every `FUN_900fcd08` call is one chunk. `FUN_9016fc48` adds an `stco` entry, plus an `stsc` entry when the samples per chunk change. Nikon's 16 891 = 9.375/s × 1801.8 s.
+  - **Audio `stsd` (+0x334):** 0x67 or 0x34 B, written once by `FUN_900fcdec`.
+  - **Video:** `stsz` 1 per frame, `ctts` ≤ 1 per frame, `stco`/`stss` budgeted at 1 per 6 frames as in stock (measured 1 per 24–30).
+- **Mic on:** the owner confirmed the mic was off for all test clips, so the audio lists were empty there.
+  - **Latent issue on the flashed build:** past 30:01 with the mic on (25p/29.97p/23.976p), the audio lists exceed their stock budget.
+    - `stco` spills into the idle audio `stsz`, which is harmless.
+    - `stsc` spills into audio `stco`, which is harmful only if `stsc` grows per chunk (unknown).
+- **Reader:** `FUN_900fc57a` copies `moov` into its own buffer (ctx+0x244) and returns a clean error 6 above 0x3ef704 B. It doesn't use the writer layout.
+
+### New layout (`tools/cave/d7200_0104_co64.S`, `DSITE layout`)
+- **Capacities:**
+  - video `stsz`/`ctts`: 204 000
+  - video `stco`/`stss`: 34 000
+  - video `stts`, audio `stts`: 512 entries each
+  - audio `stsz`: 512 entries
+  - audio `stco`/`stsc`: 85 500 (9 120 s at 9.375/s)
+  - video `stsd` 10 000 B and the misc block unchanged
+  - audio `stsd` + slack: 6 928 B
+- **Limits:** `FRAME_MAX` 203 850 and `AUDIO_MS_MAX` 9 000 s, both enforced by `CLIPMS`.
+- **Table:** 59.94p 56:40, 50p 67:50, 29.97p 113:20, 25p 135:50, 23.976p 141:40, all 30 slots (1.89× the flashed values).
+- **Check:** `tmp/idx2/layouttest.py` runs `FUN_900fe97a` in unicorn (memset stubbed). Stock reproduces 108 000/18 000/16 891/84 459 and is short against the new targets (control). The new build has no overlaps, every list reaches its target, and the lists are zeroed.
+
+### Builds (both: all `build` gates PASS, `selftest` ALL PASS, `emutest` 47/47; not pinned)
+
+| Folder | SHA256 | What |
+|---|---|---|
+| `d7200-0104-co64b-titles-normal` | `9e66287d…225c` | `co64-titles-normal` + co64 write fix (7 package bytes differ) |
+| `d7200-0104-long-titles` | `4253cf4b…b39b` | the above + new layout + 1.89× table (11 + 30 words + CRC) |
+
+- **Specs:** `D7200_0104_hq64_co64b_normal(_titles).json`, `D7200_0104_hq64_co64b_long(_titles).json`.
+- **Not rebuilt:** the HQ-only fix variant; `co64-titles-normal` supersedes it.
+- **Open before long mic-on use:** a ~20 s mic-on clip. Expect audio `stsz` sample size 4 with no table, few `stts`/`stsc` entries, and ≤ 9.375 chunks/s.
+
+## 2026-11-30: `long-titles` flashed, test 1 (mic on) passed
+
+### Pinning (before the flash)
+- All four co64b specs now carry `expected_sha256`: `co64b_normal` `0ac65571…` and `co64b_long` `24b3f4b2…` (dry runs, no titles), `co64b_normal_titles` `9e66287d…`, `co64b_long_titles` `4253cf4b…` (byte-identical to the `fw/out/` packages). `selftest` ALL PASS with 11 pinned specs, none skipped.
+
+### Flash
+- The owner flashed `d7200-0104-long-titles` (`4253cf4b…b39b`).
+- **Owner-reported:** the movie screen shows `135m50s` at 25p, correctly laid out (README test 4, 25p). The clip plays back with sound.
+
+### `DVC_3945.MOV` (read-only, `tmp/movinspect.py` + a short inline script)
+- 36.72 s, 1080p25 HQ, mic on, 283 271 655 B (< 4 GiB, so `stco`, not `co64`).
+- **Video:** 918 frames. `stts` 1 entry (918 × 1000 at timescale 25 000). `stsc` 2 entries (12 frames per chunk, last chunk 6). `stco` 77 entries, monotonic. `stss` 77 entries. Frame sizes 26 930..597 944 B.
+- **Audio:** `sowt`, 48 kHz, 2 ch, 16-bit. `stts` 1 entry (1 762 560 × 1). `stsc` 2 entries (23 040 samples per chunk, last chunk 11 520). **`stsz`: sample_size 1, count 1 762 560, no table.** The moov stores PCM frames with size 1 (QuickTime sound convention); the writer's constant 4 is bytes per stereo frame. Either way the audio `stsz` list in the writer struct stays empty.
+- **Audio chunk rate:** 77 chunks / 36.72 s = 2.1/s. A chunk is 0.48 s of audio, written with every 12-frame video chunk. At 25p that is 2.08/s; if the 12-frame cut holds at 50p/59.94p, 4.2/5.0 per s. All far under the 9.375/s the layout assumes (85 500 chunks).
+- **Result:** both inferred audio assumptions of the long build (constant-size PCM path, chunk rate ≤ 9.375/s) are confirmed in a real file. Open item (f) is answered in practice; the code path is untraced.
+
+### Bitrate (video stream, ffprobe)
+| Clip | Mode | Video Mbps |
+|---|---|---|
+| `DVC_3941` | 50p | 61.1 |
+| `DVC_3942` | 50p | 60.1 |
+| `DVC_3943` | 25p | 60.3 |
+| `DVC_3945` | 25p | 60.2 |
+- The HQ64 encoder targets ~60 Mbps independent of frame rate; 25p gets about twice the bits per frame. Per-second sums aligned to 25 frames range 33..90 Mbit in `DVC_3945` (GOP/I-frame jitter). Overall with LPCM: 61.7 Mbps, about 27 GB/h, so a full 135:50 take is about 62 GB.
+
+### Still open (README of `long-titles`)
+- A clip > 4 GiB on exFAT: first camera proof of the v2b `co64` write fix.
+- A mic-off clip past 30:01 at 59.94p (or past 72:00 at 25p): > 108 000 frames.
+- A mic-on 25p clip past 31 min: sound in sync. `tmp/co64dump.py` assumes video-only data from `0x20`, so for mic-on clips it needs the audio track's tables too.
+- In-camera playback of a short clip; FAT32 stop before 4 GiB.
+
+## 2026-11-30: auto-split (3a) and bigger writer struct (3b), read-only dig
+
+Scratch: `tmp/q-deep16..23.json`, `tmp/deep16..23/`, `tmp/litscan.py` (aligned-word literal scan of B).
+
+### Recording start (`FUN_90112c28`, UI side)
+1. Sets the clip limit (`FUN_901119b4`).
+2. **Reserves the DCF file number** (`FUN_9014e380(…, 4, …)`; `FUN_90084a7e` wraps at file 9999 and folder 999). The handle is `local_c0`.
+3. Takes six pieces from **memory class 0x12**, all tagged with that DCF handle: `FUN_901b3b7a(handle, 0x12, size)` for 40 MiB, 4 MiB, 35 MiB (sizes from the default table, see below), then 4 MiB, `0x96000` and `0x3000`. That's ≈ 83.6 MiB.
+   - If any allocation returns 0, it returns 0 and recording doesn't start. Whether the earlier pieces are freed is not checked.
+4. Stores pieces 1..3 as record buffers 1..3 (`0x9008915a`), sets the path (`thunk_FUN_9008a30e`), and kicks the record task.
+
+### Record pipeline
+- **Record task** (event handler `FUN_9008a1ce`, state at `0x100bdaa4`; events through `FUN_9023ad26(0x1038ba70, bit)`):
+  - bit `0x1`: start → `FUN_9008a0e6` → FS open of the path at `0x1038bac0`, then `FUN_902533f6`.
+  - bits `0x2`/`0x8`/`0x10`/`0x20`: stop request → `FUN_9008a01c` → `FUN_902534a0` (stop the stream, wait for event `0x802`). Bit `0x20` also sets `0x100bdaa4+0x14 = 1`.
+  - bit `0x4`: close → `FUN_9008a35e` → `FUN_902534fc`: `FUN_900fcf00`, **finalize `FUN_900fe80c`** (mdat header + `moov`), flush/close the write cache `FUN_900f8fe4`, then `FUN_902532b8`.
+- **Open (`FUN_902533f6`):**
+  - `FUN_900f8e56(buf3, fh, 0x200000, 0x11)` sets up the write cache (17 × 2 MiB).
+  - `FUN_900feee8(fh, buf2, …)` inits the writer (→ `FUN_900fe97a`).
+  - `FUN_900fd034`, then `FUN_900f99dc(writer, …, buf1)` starts the stream pipeline.
+- **Mux task `FUN_900fadc0`** (receives on `*0x100f0ba0`, replies on `*0x100f09b8`):
+  - `0x103` start writer, `0x105` video frame (`FUN_900fb3b4` → `FUN_901261aa`), `0x106` audio (`FUN_900fcd08`), `0x104`/`0x107`–`0x10a` playback/edit.
+  - An append returning 1 ("full") replies with event `0xa` (clean card-full/size stop), and the record side runs the normal stop and close.
+
+### Buffer table (`0x1038ae20`, index → (addr, size); getter `FUN_902530ec`, setter `0x902530dc`, default sizes via `0x902530d2` from `0x90caaa7c`)
+
+| Idx | Default | Use |
+|---|---|---|
+| 0 | `0x5800` | ? |
+| 1 | `0x2800000` (40 MiB) | record stream buffer (`FUN_900f99dc`) |
+| 2 | `0x400000` (4 MiB) | **record writer struct** (`0x3ed800` used, **0x12800 B = 74 KB slack**) |
+| 3 | `0x2300000` (35 MiB) | record write cache |
+| 4–6 | 81 MiB, 5 MiB, 4 MiB | `FUN_90254274` (playback/edit open, `FUN_9025358e`) |
+| 7–9 | 66 MiB, 2 MiB, 1 MiB | ? |
+| 10 | `0x400000` (4 MiB) | **edit/trim writer struct** (`FUN_9025404c` → `FUN_90253a82` → `FUN_900feee8(…, *param_1)`) |
+| 11 | `0x2300000` | edit write cache (`FUN_900f8e56(param_1[1], …)`) |
+| 12 | `0xe00000` (14 MiB) | edit, stored at `+0x3a` |
+
+### Memory class 0x12 (allocator `FUN_901b3b30` → `FUN_90080976`; class table `0x101dd5ec` + class × 0x3c)
+- **Registered at boot** in `0x900e71c8..0x900e74d4` (`0x901b3a2c(desc, class)` per class). Class 0x12: region **`0x15839000` B (344 MiB)**, block size = **2 × `FUN_900e7152(...)`**, bucket count 100, block-allocator type.
+- **Block size:** `FUN_900e7152` returns a still-image size budget from the tables at `0x902f094c` / `0x902f0a6c` / `0x902f0b84`, + `0x3600`. Allocations are rounded up to whole blocks (`ceil(size / block)`).
+  - **Corrected later the same day:** the block size is fixed at **`0x287400` (2.53 MiB), 136 blocks**, not "~1–44 MB depending on the photo settings". See "3b memory dig" below.
+- Class 0x12 is the shared still/burst buffer: `0x9002213c…` uses `0x901b3c08(0x12, size)` (free-count query) for shot-capacity estimates.
+
+### 3a: seamless auto-split, assessment (nothing built)
+- **Nothing like it exists in stock.** Every stop ends the recording, and a new file needs a new start from `FUN_90112c28`.
+- **One writer and one cache exist.** A split would have to run mid-stream: finalize A, flush/close A, then open B (FS open + cache + `FUN_900feee8`), while the encoder fills buffer 1.
+  - At the 56:40 limit, `moov` is ~2–3 MB, so maybe 1–2 s. Buffers 1 + 3 hold roughly 9–10 s at ~7.7 MB/s, if they queue (not verified).
+- **New code needed:**
+  1. a trigger in the mux that holds frames instead of stopping
+  2. the cut on a keyframe
+  3. an audio cut aligned to video (audio chunks are 0.48 s, cut every 12 frames, not on keyframes)
+  4. a new DCF reservation from the record side (`FUN_9014e380` today runs only in the UI start path)
+  5. a handover of the six buffers, which are tagged with A's DCF handle
+  6. UI elapsed/remaining bookkeeping
+  7. error handling if B can't be opened (card full, folder 999 / file 9999)
+- **Verdict:** possible in principle; high risk, large effort, can't be emulated. With `long-titles` limits, the payoff is mostly FAT32 cards. **Parked.**
+
+### 3b: bigger writer struct, assessment (nothing built)
+- **Needed changes:**
+  1. Default sizes for **both** index 2 (record) and **index 10 (edit/trim)**. `FUN_900fe97a` memsets the whole struct, so growing only index 2 would make every in-camera trim overwrite memory.
+  2. The struct size literal `0x3ed800` (`0x900fecb0`) and the 11 layout words.
+  3. The clip-length table and the assembler guards.
+- **Gain:** at 8 MiB, about 2× again: ~113 min at 59.94p, ~4.5 h at 25p (~51 GB at 60 Mbps).
+- **Risk: medium** (lowered by the "3b memory dig" below).
+  - If class 0x12 runs out, recording simply doesn't start, but only on the camera. The earlier pieces may leak until the mode changes (unchecked).
+  - The reader's `moov` cap (`0x3ef704`) only matters for in-camera playback; files over 4 GiB are rejected anyway.
+- **Alternative with no memory risk:** re-tune the budgets inside the existing 4 MiB using measured ratios (audio chunks 9.375/s budget vs 2.1/s measured at 25p; video chunks 1/6 vs 1/24–30). That's +10–20 %, once every frame rate has been measured mic-on and mic-off.
+- **Not traced here:** who allocates buffers 4..12, the movie-mode block size, other class-0x12 users during recording, and the cleanup on allocation failure in `FUN_90112c28`. All four are answered in "3b memory dig" below.
+
+## 2026-11-30: 3b memory dig (higher confidence), read-only
+
+Scratch: `tmp/q-deep24..28.json`, `tmp/deep24..28/`, `tmp/csdis.py` (capstone Thumb disassembly with literal values), `tmp/basescan.py` (stores through a literal base), `tmp/c12scan.py` (every allocator call with a given class).
+
+### Who allocates the writer structs (high confidence)
+- `FUN_900feee8` (writer init → `FUN_900fe97a`) has **exactly two callers**: record `FUN_902533f6` (buffer 2) and edit/trim `FUN_90253a82` (buffer 10).
+- **Buffers 1–3** are filled only by record start `FUN_90112c28` (setter wrapper `FUN_9008915a`, called only from there). Sizes come from the default table through `FUN_90089140` (slot 0/1/2 → index 1/2/3). They're class 0x12 with **no fallback**.
+- **Buffers 4–12** are filled only by playback/edit entry `FUN_9016e02c` (← `FUN_90251594` ← `FUN_9023b872`):
+  - A loop over 9 (slot, class) pairs from `0x90ce4810` (all class 0x12) takes each size from the default table through `0x90252af8` (slot 6 → index 10) and stores it with `FUN_90252afe`.
+  - Each failed allocation **falls back to class 0**.
+  - Then 6 more class-0x12 allocations follow, with **no null check**: `0x3f4800`, `0x9600`, 1 MiB, 512 KiB, 1 MiB, 4 MiB.
+  - `FUN_902540cc` clears indices 4–12.
+- **Buffers 13/14:** `FUN_900986e0` (5 MiB + 4 MiB + a fixed 4 MiB, class 0x12 with class-0 fallback). They feed a reader-side path (`FUN_90253daa`), not a writer.
+- **Default table:** `0x90caaa7c` (B block, patchable data). The getter `0x902530d2` is its only reader (literal at `0x90253104`). Index 2 = `0x90caaa84`, index 10 = `0x90caaaa4`. Index 13 = 5 MiB, 14 = 4 MiB.
+- **Sizes are dropped before the writer:** `FUN_9008a0e6` and `FUN_9025404c` pass only the addresses to the open functions. So the writer's only bound is the `0x3ed800` literal (one occurrence, `0x900fecb0`). The reader cap `0x3ef704` appears once too (`0x900fc65c`).
+- The fixed 4 MiB 4th piece in `FUN_90112c28` (`puVar1+0x60`) is **not** the writer.
+
+### Class 0x12 block size: fixed at 2.53 MiB (medium-high confidence)
+- `FUN_900e71c8` (only caller: the boot init around `0x90143f58`) registers class 0x12 once:
+  - `desc = {0x110, 0x15839000, 2 × FUN_900e7152(0x100af720), 100, base, type 1}`
+- **The descriptor at `0x100af720`** comes from the RAM data image (RAM4_data, `0x100a1a80` ← `0x91164380`): `00 00 00 02 02 00 00 00 00 00 00 02`.
+  - No code writes `0x100af720..0x100af72b`. I checked every literal near it (`0x100af6fc`, `0x100af700`, `0x100af706`, `0x100af640`) for stores and address calculations.
+  - Not ruled out: a write through a computed pointer.
+- **Result:** `FUN_900e7152` = `0x143a00` (T0[8] + T1 + T2 + `0x3600`), so a **block is `0x287400` (2.53 MiB)** and there are **136 blocks**. It doesn't depend on the photo settings.
+- **Type-1 pool:**
+  - Init: `0x900a3568`. Allocation: `0x900a369e`.
+  - An allocation needs `n = ceil(size / block)` blocks in **one contiguous free run**, searched by run length up to bucket 100. **Anything over 100 blocks always fails.**
+  - Free is `FUN_901b3bb4(ptr, class)`.
+
+### Block budget
+
+| User | Stock | Writer at 8 MiB |
+|---|---|---|
+| Record start (40 + 4 + 35 + 4 MiB + `0x96000` + `0x3000`) | 36 blocks | 38 |
+| Playback/edit entry (buffers 4–12 + 6 extras) | 96 | 98 |
+| Class 0x11 sub-pool, `FUN_900e99ca` (`0x926d000` = 146 MiB) | 58 | 58 |
+| Buffers 13/14 user `FUN_900986e0` | 6 | 6 |
+| Remote module, e.g. `0xafc800` (11 MiB) | 5 each | 5 each |
+
+- **Class 0x11 sub-pool:** carved when live view starts (`FUN_901d0ec6`, if `param+0x30 == 1`; ← `FUN_901419e6`) and freed by `FUN_900e9a20` (← `FUN_901cf3b6`, `FUN_901d2da6`). Which live-view mode sets the flag isn't traced.
+- **Worst known movie-mode combination:** sub-pool + record = 58 + 38 = **96 of 136**, so ~40 blocks (~100 MiB) are spare and 3b needs +2.
+- **Playback + sub-pool** = 154 > 136, so stock can't run them together.
+- **Remote module (`0x9026xxxx`):** it answers with PTP `0x2019` ("device busy"), so it's the remote (Wi-Fi/USB) code. Its class-0x12 allocations dereference the result with **no null check** (`0x90263efc`, `0x90264942`, `0x90264bc8`).
+- **Still pipeline:** many class-0x12 users in `0x9005xxxx`–`0x9006xxxx` with computed sizes (`tmp/c12scan.py 0x12`). How much they hold during movie live view, or while a burst is still being written when playback opens, isn't known statically.
+- `FUN_900e9f12` (an 88 MiB class 0x16 carve from 0x12) has no callers; class 0x16 has its own boot region.
+- `0x901d4b36` is an allocator self-test (allocate, free, repeat), not a real user.
+
+### When memory runs out
+- **Record start:** `FUN_90112c28` returns 0, so recording doesn't start.
+  - The six pieces are freed by a routine at `0x901125de..0x9011262c`, which null-checks each pointer and then releases the DCF handle (`FUN_9014e5c4`).
+  - Not traced: whether that routine runs right after a failed start.
+- **Playback/edit entry:** the 9 table buffers fall back to class 0, so they're safe. The 6 extras and the remote module would dereference null. That only bites if stock already had less than 2 blocks to spare at that moment.
+
+### 3b sizing found by the block math
+- **3b-lite:**
+  - Stock 4 MiB already takes 2 blocks = **`0x50e800` (5.06 MiB)**.
+  - Growing buffers 2 and 10 **and** the struct literal to `0x50e800` costs **0 extra blocks**.
+  - The lists get ~1.29× bigger: roughly **72 min at 59.94p, ~2 h 54 at 25p**. This is an estimate; the layout script computes the exact figures.
+- **Full 3b:**
+  - 8 MiB and **`0xa1d000` (10.1 MiB)** both take 4 blocks (+2 over stock).
+  - At 10.1 MiB the lists get ~2.5×: roughly **2 h 26 at 59.94p, ~5.8 h at 25p**.
+- **Both depend on the 2.53 MiB block size.** If a running camera uses a bigger block, 3b-lite is just a small growth, which is still safe.
+- **Changes for either:**
+  - 2 table words (`0x90caaa84`, `0x90caaaa4`)
+  - the `0x3ed800` literal (`0x900fecb0`)
+  - the 11 layout words (`0x900fecb4..0x900fecdc`)
+  - the 30 clip-length table words
+  - the assembler guards
+  - an emulator layout check (`tmp/idx2/layouttest.py` with the new struct size)
+- **Side effects:**
+  - Finalize writes a proportionally bigger `moov` (≤ ~struct size) through the 35 MiB cache, so a long clip takes a few seconds longer to stop.
+  - The in-camera reader cap only affects files over 4 GiB, which it rejects anyway.
+
+### Confidence
+- **Writer-allocation side:** high.
+- **Memory side:** 3b-lite low risk, full 3b medium-low risk.
+- **Still unknown:**
+  - how much class 0x12 the still pipeline holds during movie live view or right after a burst
+  - which live-view mode carves the class 0x11 sub-pool
+  - a write to the descriptor through a computed pointer
+
+## 2026-11-30: 3b target fixed at 6 blocks + elapsed-time counter idea (owner's decisions)
+
+### 3b: 6 blocks
+- **Target:** buffers 2 and 10 and the struct size = **`0xf2b800` (15.2 MiB)**, exactly 6 blocks of `0x287400`.
+- **Why:** the owner uses a dummy battery, so power isn't a limit, and the camera shouldn't limit itself.
+- **Lists:** about **3.86×** the current struct (`0xf2b800 / 0x3ed800`). Rough clip limits, scaled from `long-titles`:
+
+| Frame rate | `long-titles` | 6 blocks (estimate) |
+|---|---|---|
+| 59.94p | 56:40 | ~3 h 39 |
+| 50p | 67:50 | ~4 h 22 |
+| 29.97p | 113:20 | ~7 h 18 |
+| 25p | 135:50 | ~8 h 45 (~250 GB at 64 Mbps) |
+| 23.976p | 141:40 | ~9 h 07 |
+
+- **Memory:** +4 blocks per mode (record 36 → 40, playback/edit 96 → 100). The worst known movie-mode combination is 58 + 40 = 98 of 136, with ~38 spare. Each writer needs one contiguous run of 6 blocks.
+- **Other limits are OK:**
+  - `moov` durations are u32 (timescale 60 000 → 19.9 h; 25 000 → 47.7 h).
+  - Remaining-time minutes stay at 3 digits (≤ ~550).
+  - Audio lists need about 9.375/s × ~33 000 s; the layout script must budget for that.
+- **Fallbacks if 6 blocks misbehave on the camera:** 4 blocks (`0xa1d000`) or 3b-lite (`0x50e800`, 0 extra blocks).
+- **Risk:** medium-low. The unknowns are unchanged from "3b memory dig".
+
+### Elapsed-time counter (idea, nothing dug)
+- **Problem:** while recording, the camera shows the time left. Working out how long the clip already is from the limit (e.g. 56:40 minus what's shown) is inconvenient.
+- **Owner's decision (same day): a menu choice in the `i`-button menu** (movie live view), with three values:
+  - **remaining only:** stock, and the default
+  - **elapsed only**
+  - **both**
+
+  Elapsed = clip limit − remaining, unless the UI already keeps an elapsed count.
+- **To dig first:**
+  - where the recording-time overlay is drawn (rear LCD; maybe also the top LCD and HDMI)
+  - whether the UI already keeps an elapsed count. 3a found "UI elapsed/remaining bookkeeping" near the record start `FUN_90112c28`; the menu's remaining time is `FUN_901137ea`.
+  - the `i`-menu item table in movie mode: slot count, whether a slot is free, and how an item names its setting, values, strings and icon
+  - a free byte in the saved settings, so the choice survives a power cycle
+  - the strings: English only, or with the titles approach
+- **Risk:**
+  - The display part only touches the screen, so it's low.
+  - The `i`-menu item and the saved-settings byte are new territory, so it's unknown until dug.
+- **Fallback:** put the choice in a normal menu, or ship a fixed "both".
+
+## 2026-11-30: `DVC_3947`, test 2 passed with the mic on (`long-titles`)
+
+The file is in the project root and was only read.
+- **Clip:** 35:57 (2157.205 s), 1080p59.94 HQ, mic on, 16 644 348 903 B (15.5 GiB), exFAT. Layout: `ftyp` (minor `20070900`), `mdat` (64-bit header) at `0x10`, then `moov` at `0x3dfff36a8` (1.4 MB) with `udta`/`NCDT`.
+- **Video:**
+  - 129 303 frames (> 108 000, so past the old limit)
+  - `stts` 1 entry, timescale 60 000
+  - `stsc` 2 entries: 30 frames per chunk, the last chunk 3
+  - `ctts` 86 202 entries (0.67/frame)
+  - `stss` 4 311 (one keyframe per chunk)
+  - `co64` 4 311 entries
+- **Audio:**
+  - `sowt` 48 kHz, `stsz` `sample_size=1` count 103 545 842 (no table)
+  - `stsc` 2 entries: 24 024 samples per chunk, the last 2 402
+  - `co64` 4 311 entries, so **2.0 chunks/s**
+- **`co64` check (`tmp/ilvcheck.py`):** offsets were rebuilt by interleaving video chunks (from `stsz`/`stsc`) and audio chunks (`samples × 4 B`), starting at `0x20`.
+  - **0 mismatches** in both tracks, and the rebuilt end equals the end of `mdat` (`0x3dfff36a8`).
+  - 3 198 video and 3 199 audio entries are ≥ 4 GiB.
+  - **This is the camera proof of the co64 v2b write fix** (the DMA/cache bug is gone).
+- **Sync and playback:**
+  - The video and audio `mdhd`/stream durations are both 2157.205 s.
+  - ffprobe parses the file cleanly, and ffmpeg seeks to 1100 s and 2150 s and decodes with no errors.
+- **Owner report:** in-camera playback refuses the file. This is expected: the in-camera reader rejects files over 4 GiB (see the `long-titles` README, "Why it's safe").
+- **Covers:** README test 2, with the mic on. Test 3 asks for 25p; 59.94p with sound is already in sync.
+
+## 2026-11-30: test 3 passed (`DVC_3949`), delete check, FAT32 display, 3b built (`xl-titles`)
+
+### Test 3 passed (`long-titles`, 25p, mic on)
+- **Clip:** `DVC_3949.MOV` (project root, only read): 32:20, 1080p25, mic on, 11.5 GB (11 526 226 862 B), exFAT.
+- **`co64` check (`tmp/ilvcheck.py`):** 4 042 video + 4 042 audio chunks, **0 mismatches**.
+- **Sync:** both tracks 1939.800 s; the tail decodes.
+- **Owner report:** in-camera playback refuses it (expected, > 4 GiB).
+- **Covers:** README test 3. With `DVC_3947` (59.94p) both of the owner's main frame-rate families are proven with sound past the old limits.
+
+### Open item (b): in-camera delete of a > 4 GiB file (passed in practice)
+- The owner deleted `DVC_3949` in-camera. The card's used space afterwards, **411 clusters of 256 KiB**, matches the remaining files + filesystem metadata exactly, so the delete freed the whole cluster chain.
+- **Not run:** `fsck.exfat -n` (needs unmount + root). Confidence that the FS is clean: high, not certain.
+
+### FAT32 display
+- A FAT32 card shows **8m08s** max at 1080p60 (mic on). That's exactly the FAT32 guard's design value, so the guard is active.
+- An actual FAT32 stop just under 4 GiB hasn't been recorded (README test 5, partly done).
+
+### File times (not a bug, dropped)
+- The camera stamps files with the recording **start** time.
+- Linux shows card times +1 h. Likely cause: the camera's time zone is set to UTC+0 while the clock shows CET, so the FAT/exFAT times are read as UTC. Not a firmware issue; the owner dropped it.
+
+### 3b built: `fw/out/d7200-0104-xl-titles/` (6 blocks)
+- **SHA256** `40d6549039f6c978ac258de783247041bfa1ed5105c6fb6db0f90fa6e477fa59`. README with a test plan.
+- **Changes vs `long-titles`:** writer struct literal (`0x900fecb0`) + default sizes of buffer 2 (`0x90caaa84`) and buffer 10 (`0x90caaaa4`) = **`0xf2b800`**; the 11 layout words → **822 000 frames / 305 000 audio chunks**; the 30 clip-table words; the assembler guards scaled to the new size.
+- **Clip table capped at 9:00:00** (precaution: keeps every clip length in seconds under 32 767 in case some 16-bit seconds count exists; none known, none ruled out).
+
+| Frame rate | `long-titles` | `xl-titles` |
+|---|---|---|
+| 59.94p | 56:40 | **3:48:30** |
+| 50p | 67:50 | **4:33:50** |
+| 29.97p | 113:20 | **7:37:00** |
+| 25p | 135:50 | **9:00:00** (cap) |
+| 23.976p | 141:40 | **9:00:00** (cap) |
+
+- **Specs (pinned):** `tools/patches/D7200_0104_hq64_co64b_xl.json` (`a4622963…e734`, dry-run only) and `D7200_0104_hq64_co64b_xl_titles.json` (`40d65490…fa59`).
+- **Source:** `tools/cave/d7200_0104_co64.S` is now the 6-block version (sha256 `26732a8a…`). The long source is archived as `tools/cave/archive/d7200_0104_co64_long.S` (`ed3e194a…`).
+- **Checks:** build gates, `selftest` ALL PASS, mkspec PASS (+ negative tests for the new guards), `tmp/emutest.py` 47/47, `tmp/idx3/layouttest.py` (new copy that reads the struct size from the package) PASS, and the control fails as expected.
+- **Revert:** `long-titles` (`4253cf4b…b39b`). Smaller fallbacks: 4 blocks `0xa1d000`, 3b-lite `0x50e800` (see "3b memory dig").
+
+### `xl-titles` very likely flashed + hour-field request
+- **Owner report (end of day):** the remaining time now shows **`520m05s`**. `long-titles` can't show more than 141m40, and `xl-titles` caps 25p/23.976p at 540m, so `xl-titles` is very likely on the camera. **Inferred, not confirmed.** 520m05s < 540m suggests free space (or a different frame rate) is the limit; not checked (card not mounted).
+- **3-digit minutes work** on the display (as predicted, ≤ ~550).
+- **Owner request:** add an hour field to the remaining time (e.g. `8h40m05s`). To be dug together with the elapsed-time counter (same overlay / formatter).
+
+## 2026-11-30: elapsed-time counter + hour field, read-only dig part 1 (time formatters)
+
+Goal: find where the movie live-view remaining time (`135m50s`, now `520m05s`) is formatted, for the elapsed counter and the owner's hour-field request. **Not found yet**; this part rules out the obvious candidates.
+
+### Every time-format string in B (ASCII; no UTF-16 time formats exist)
+| String @ | Format | Referenced by (`adr`) | What it is |
+|---|---|---|---|
+| `0x9023ce60` | `%02dm%02ds` | `0x9023ce34` (`FUN_9023cde4`), `0x9023ceb8` (`FUN_9023ce8c`) | **Movie playback** (`CMoviePlayApplicationService`, debug names at `0x902fd3c8`), see below |
+| `0x90163e04` | `%02dh %02dm %02ds` | `0x90163c42`, `0x90163cbe` | seconds → h/m/s via `snprintf` (`0x9015e358`); likely interval timer / time-lapse (not traced) |
+| `0x9026e164` | `%02dh %02dm %02ds` | `0x9026e110` (buffer 12 B; a separate format at `0x9026e154` when hours ≥ 100) | same kind, not traced |
+| `0x901f7474/78/94` | `%dm`, `%02d:%02d:%02d`, `-%dm`, `%3d.%2d` | `0x901f70e6..0x901f7180` | debug/statistics screen (64-bit counters into `sprintf` `0x9015e4c0`), not the overlay |
+
+String pointers are never stored as literal words; code loads them with `adr`/`subw pc`, so search with an `adr` scan, not `tmp/litscan.py`.
+
+### Movie playback time (`0x9023c000..0x90240000`), not the recording overlay
+- `FUN_9023ce8c(screen, ms, mode, force)`: `s = ms/1000`; skips if `s == [0x100bb62c+0x10]` (cache) unless `force`; `snprintf(buf, 8, "%02dm%02ds", s/60, s%60)`; text → widget `0xac7` (`thunk_FUN_9010cafc(id, screen)` gets the widget, `FUN_901a8e74(str, n, 0xd)` sets text). 7 callers in the module, all passing `[0x102d8304]` (the struct at `0x102d82f8` + `0xc`).
+- `FUN_9023cde4(screen, ms)`: widget `0xac8` = `"/"` (8 B copied from `0x903471cc`), widget `0xac9` = `%02dm%02ds` of `[0x102d8308]`. So playback shows **`position / total`**.
+- The struct is filled by `FUN_9023b984` / `FUN_9023b9e8` (`CMoviePlayApplicationService_GetMoviePlayInformation`-style service calls).
+- **Buffer is 8 B:** `520m05s` + NUL just fits; minutes ≥ 1000 or an `h` field would be truncated here. Only relevant if playback should ever show > 999 min (it can't: the in-camera reader refuses > 4 GiB files).
+
+### Remaining-time sources (from earlier sections)
+- `FUN_901119b4(ctx)`: clip limit = min(table, card time) → `ctx+0x3c` (ms). Callers: `FUN_90112c28` (record start, ×2), `FUN_901124f6`, `FUN_90113a14`, `FUN_90113b66`, and two places with no Ghidra function (`0x90113e38`, `0x90114042`).
+- `FUN_901137ea(mode, &out)`: movie-menu remaining time per frame-size entry. **No direct callers and no pointer to it in B** (probably reached through a computed pointer).
+
+### Conclusion so far
+- The live-view countdown isn't built with any `printf` format string in B. It's most likely drawn with **digit glyphs / a number-field widget** (`"m"`/`"s"` as separate glyphs or strings), so no format string to patch.
+- **Next (part 2):** follow the remaining-ms value from `ctx+0x3c` during recording (the two nofunc callers `0x90113e38` / `0x90114042`, and who subtracts elapsed) to the GUI side, then find the widget/glyph routine that draws it. That's also where an `h` field would go.
+- Ghidra queries used: `tmp/q-rectime1..3.json` → `tmp/deep29..31/`.
+
+## 2026-11-30: elapsed-time counter + hour field, read-only dig part 2 (LV countdown found)
+
+**The live-view remaining time is drawn by `FUN_9019e45c`** (no direct callers; its pointer `0x9019e45d` sits in an overlay handler table at `0x9033c490`, next to the other `FUN_9019d9b0..9019ea57` overlay items). Confidence: **high** (only user of the only `%02um%02us` string in B; data path traced end to end).
+
+### Data path (record module → screen)
+1. `FUN_901119b4` → clip limit ms at `ctx+0x3c`, `ctx = 0x101f0630` (so `0x101f066c`).
+2. `FUN_901118c8` / `0x90111dd0..` / `0x90113280..` publish it as **property `0xef0c` = limit ms**, and **property `0xef0d` = elapsed ms** (rounded down to whole seconds; `FUN_90089100` gives the elapsed time, capped at the limit). Setter `FUN_901b08ba(id, …)`, getters `FUN_901adb5c(id)` / `FUN_901b160c(id)` / `FUN_9019b490(id)`.
+   - **An elapsed value already exists** (`0xef0d`), so the elapsed counter needs no new bookkeeping.
+3. `FUN_90111880(limit, elapsed)` also posts **remaining seconds** as item `0x1d` (16-bit big-endian) into a 20-byte status packet (`FUN_900e69a2` → `FUN_9008355a`, sent with `FUN_9009fee4(0x12, …, 0x14)`). That's an external link (likely Wi-Fi/remote), **not** the screen.
+   - `0x902614f6` (big-endian `rev` stores of `0xef0c − 0xef0d`) is the same kind of remote packet.
+4. `FUN_901b5fc6` (screen-info builder, 13 callers) does `remaining_s = (0xef0c − 0xef0d) / 1000` (0 if negative) → **`u16` at `0x102b97f4 + 0xaa`** (`strh` at `0x901b63bc`). 16 bits = max 65 535 s (18:12:15), so the xl cap of 32 400 s fits.
+   - Other readers of `+0xaa`: `0x901b84ec`, `0x901b8512` (not traced; same module as the builder).
+5. `FUN_9019e45c`, overlay item `0x19`, slot 7, text widget id `0x34`:
+   - `s = ldrh [0x102b97f4+0xaa]` (skipped if `[+0xb8] != 0`), `min = s/60`, `sec = s%60` (`0x9015e4d8`).
+   - If `[+0xb8] == 0` and `[+0x69] != 0` → text `"--m--s"` (`0x9019e87c`).
+   - Else (`0x9019e5ba..0x9019e5d0`): `snprintf(sp+4, 7, "%02um%02us", min, sec)` (fmt `0x9019e888`), then `buf[6] = 0` (`strb` at `0x9019e5ca`), then `FUN_9019ced6(0x34, 0x19, 7, buf, style)` (style `r5` from the table at `0x9033c2e6`; forced to `0x315` when `FUN_901142e8() == 8`).
+   - Stack: `push {r1–r11, lr}`, so the buffer is the two slots `sp+4..sp+0xb` = **8 B**; `sp+0` holds the 5th argument; `sp+0xc` is saved `r4`.
+   - `FUN_9019ced6` sets up the widget and calls `FUN_901a8e74(text, len_byte, 0x34)`; `len_byte` is item `+0x20` of a layout table built in RAM (`[0x90ceaccc + 0x19*4]` = `0x100e6670` at runtime), so the widget's max length isn't known statically.
+
+### What this means for the display
+- **At most 6 characters are shown** (size 7 and the forced NUL at `buf[6]`). Stock never needs more (`20m00s`). With 3-digit minutes the code produces **`135m50` / `520m05`** (the `s` cut off). The owner reported `520m05s`; **to confirm on the camera** (if a trailing `s` really shows, something else draws it and this needs another look).
+- `%02ds` at `0x9019d31c` (`adr` at `0x9019d016`, `sprintf` into a buffer, widget `0x2f`, item 5) is a different overlay item (seconds-only count, likely self-timer/interval); not the movie countdown.
+- Part 1's verdict "not printf-formatted" was **wrong**: part 1 only searched `%…d` formats; this one uses `%02u`.
+
+### Patch options (none built; owner's go needed)
+- **Hour field, smallest (recommended):** branch the 0x18-byte format block `0x9019e5ba..0x9019e5d0` to a cave routine that formats `"%uh%02um"` when `s ≥ 3600` (`8h40m`, ≤ 6 chars, fits the existing buffer and widget) and the stock `"%02um%02us"` otherwise. No layout or stack change. Seconds hidden while ≥ 1 h remains.
+- **Hour field, full `8h40m05s`:** 8 chars + NUL > the 8-byte buffer, so the cave needs its own stack buffer and must call `FUN_9019ced6` itself; risk: the widget's length byte / pixel width (unknown, RAM layout table) may clip or overlap the next item. Needs a further dig (find who builds `0x100e6670`).
+- **Elapsed counter:** same hook; `s = FUN_901b160c(0xef0d) / 1000` instead of `+0xaa`. "Both" needs a second text widget (none identified). The `i`-menu item + a saved setting byte are **not dug yet**.
+
+Ghidra queries: `tmp/q-rectime4..7.json` → `tmp/deep32..35/`. New scratch tools: `tmp/movwscan.py` (movw/literal scan for an imm16), `tmp/fieldscan.py` (base literal + field displacement access scan).
+
+## 2026-11-30: elapsed counter + hour field, read-only dig part 3 (owner's answers, widget width, movie `i`-menu)
+
+### Owner's answers
+- The camera shows **`520m05`** (no `s`): confirms the 6-character cut-off from part 2 (`snprintf(…, 7, …)` + `buf[6] = 0`).
+- **Hour-field design chosen:** `8h40m` while ≥ 1 h remains, stock `59m59s` below (part 2 "smallest" option). Not built yet.
+
+### Widget width (moot for the chosen design)
+- The overlay layout objects are **initialised data**: RAM `0x100e5800..0x100e8000` = B image at **RAM + `0x810c2954`** (found via the self-pointers `obj+8 == obj+0xc`). Screen `0x19` = RAM `0x100e6670` = B `0x911a8fc4`, items from `0x100e667c`, stride `0x24`.
+- Item layout (from `FUN_9019ced6`): `+0x0a` 4×u16 rect (LCD), `+0x12` 4×u16 rect (other output, picked when `[0x100b0a66] == 1`), `+0x1c` widget pointer (runtime), `+0x20` text-length byte (0 in the image, filled at runtime). Items 0–5 of screen `0x19` are 88×36 px boxes (e.g. `(4,88)-(92,124)`).
+- Item 7 (the countdown) sits after a nested header at `0x100e6754` (`{0,0x839},{0x839,6}, 0x100e66d0`), so its static bytes don't decode cleanly; not resolved.
+- **Why it doesn't matter:** `8h40m` is 5 characters; the camera already draws 6 there (`520m05`) without problems. Remaining risk: whether this font has an `h` glyph (other screens print `h` with a different code path). **Check on the camera after flashing.** The longest possible text is `9h00m` (xl cap); the u16 maximum would be `18h12m` (6 chars), still fine.
+
+### Movie `i`-menu (medium-high confidence)
+- **Descriptor** at `0x91044f18` (referenced from the screen table at `0x911b4d0c`, entry for id `0xa`): `{rects 0x91044eb0, items 0x91044ec0, count 11, 0x91044ea0, 0x319, 0, handler 0x9026d7e3, handler 0x9026d50d, cursor map 0x91044e94, 0x91044e2c}`.
+- **Items** `0x91044ec0`, 11 × `{u32 index, u32 string id}`: 0 Image area (908), 1 Frame size/frame rate (1258), 2 Movie quality (1009), 3 Microphone sensitivity (1012), 4 Frequency response (1339), 5 Wind noise reduction (1323), 6 Set Picture Control (978), 7 Destination (486), 8 Monitor brightness (715), 9 Highlight display (1391), 10 Headphone volume (1320).
+- **Rects** `0x91044eb0`: two column boxes (`(0xa4,4)-(0x26a,0x2c)` and `(0x17a,4)-(0x340,0x2c)`), so the grid is **2 columns**: 11 items in 6 rows leave **one empty cell** (to confirm on the camera).
+- **Cursor property `0xe41f`** (map at `0x91044e94` = `{0xe41f, 0x91044e3c, 11}`): pairs `{code, index}` = (0,0) (1,1) (2,2) (4,3) (7,4) (8,5) (0xb,6) (5,7) (6,8) (3,9) (9,10). **Code `0xa` is unused**: a natural code for a 12th item.
+- `FUN_9026d6ec`: widget `0x8004` is shown only when `0xe41f == 0xb` (Picture Control) and property `0xe3de == 1`.
+- The module is around `0x9026d000..0x9026e200`; it also holds the `%02dh %02dm %02ds` formatter at `0x9026e110` (likely the Destination item's card-time display).
+- **Not found yet:** where an item code is dispatched to its setting page, how a cell draws its current value, and a free saved-settings byte.
+
+### What a 12th `i`-menu item would need (estimate; nothing built)
+1. A 12-entry copy of the item table in the cave (`{11, string id}`), and the descriptor's pointer + count changed (2 words), plus a 12-pair cursor map with code `0xa`.
+2. A string: no "time display"-like string exists in the UI table (searched English); the titles hook (`0x9013033c`) could serve new text for a chosen ID.
+3. The dispatch for code `0xa` (open a 3-option page, or cycle on OK) and a value icon/text for the cell: **the big unknowns**.
+4. A persistent setting byte (not dug).
+- **Simpler fallbacks:** (a) a build-time choice (remaining / elapsed) with no menu; (b) one of the existing items' long-press/alternate paths (not dug).
+
+Ghidra queries: `tmp/q-imenu1.json` → `tmp/deep36/`. Strings dump: `tmp/strings_en.txt` (id → English text).
+
+## 2026-11-30: hour field built (`xl-titles-hour`), owner confirmed the movie `i`-menu
+
+- **Owner's `i`-menu check:** the 11 items on the camera are exactly the 11 in the descriptor at `0x91044f18` (part 3), in that order. Whether one grid cell is empty wasn't reported.
+- **Built:** `fw/out/d7200-0104-xl-titles-hour/` (SHA256 `0e0ed3df…0c8c`, NOT flashed). The spec is `D7200_0104_hq64_co64b_xl_titles_hour.json` (pinned), and the source is `tools/cave/d7200_0104_hourfield.S`.
+  - **Site:** `0x9019e5ba` (12 B, the `snprintf` setup + `blx`) becomes `b.w lvtime_hook`.
+  - **Cave:** `0x90277800..0x90277872` (114 B). It formats from the stock minutes (`r3`) and seconds (`r1`) with digit loops and resumes at `0x9019e5c6`.
+  - **Output:** `%uh%02um` from 60 min up; below that, the same text as stock `%02um%02us`.
+  - **Why no `snprintf`/divide call:** both are ARM code reached by `blx` (`0x9015e358`, `0x9015e4d8`), and `mkspec.py` forbids `blx` in caves.
+- **Checks:**
+  - mkspec PASS
+  - build gates PASS
+  - selftest ALL PASS (gate 5 covers the new spec)
+  - emutest 47/47
+  - `tmp/hourtest/hourfmt_emu.py`: 65 536/65 536 (every u16 value, run on the built package's B block, frame and stack checked)
+- **Text styles:** text style `0x34` (this widget's first argument to `FUN_9019ced6`) is used by no other caller of `FUN_9019ced6`. The others: `0x2d` draws `1/`, `0x32` draws `K`/`k`, `0x33` draws `X`.
+  - The style table is at RAM `0x100a609c` (12 B entries; read in `FUN_901a8e74`).
+  - It is **not** at RAM + `0x810c2954` in B: the bytes there don't look like style entries. So it's still unknown whether style `0x34`'s font has an `h`. **Camera check.**
+
+### Movie `i`-menu dig, part 4 (started; read-only, nothing built)
+- **Descriptor handler `0x9026d50d`** (thumb `b` to `FUN_9026d4b6`). The real function is `0x9026d50e(kind r0, value r1)`: it is the **cell value-icon picker**.
+  - `FUN_9026d610` stores it as a function pointer at `[DAT_901c4df0 − 0x18]`.
+  - It switches on a *kind*, not on the cursor code: kinds 0, 6, `0xa`, `0xc`, `0x16`, `0x17`.
+  - For each kind it looks up the value in a `{value, icon}` pair table with `FUN_901ffa2e(table, n, value, default)`: `0x91046d08` (8), `0x91046d48` (4), `0x91046d68` (6), `0x91046d98` (3), `0x91046db0` (5), `0x91046dd8`/`0x91046de0` (1).
+  - It then draws the icon via `FUN_901a1d58(icon, ctx)`, or `FUN_901a875e` / `FUN_901a8904` for kind `0x17`.
+  - The result is stored at `0x10424950[value]`.
+- **Descriptor handler `0x9026d7e3`** is the screen-open hook. It creates widget `0x8004` with `FUN_901c538a(…, 0x8004, string 0x97d, 0, {0x69, 0x319, 0x100f1f78, 0x100f1f78})`, then tail-calls `FUN_9026d6ec` (the Picture Control extra widget).
+- **Small getters `0x9026d76a` / `0x9026d7a4`:** they map properties `0xe3eb`/`0xe3ec` and `0xe3ed`/`0xe3e7` to icons through RAM pair tables at `0x100f2150`, `0x100f2188`, `0x100f21c0`, `0x100f2260`. These are the per-item value getters (which item each belongs to isn't traced yet).
+- **Still open:**
+  - where the cursor code (`0xe41f`) dispatches OK to a settings page
+  - the item → kind/getter table (probably the `0x91044e2c` / `0x91044ea0` descriptor fields)
+  - a free saved-settings byte
+  - **Assessment:** a 12th item means a new kind + icon set + settings page in a widget framework that's only half-mapped. It's at least several more dig rounds, with **medium-low** confidence of a clean result. The fallbacks from part 3 (a build-time choice, or reusing an existing item's alternate path) stay much cheaper.
+
+## 2026-11-30: `xl-titles-hour` on the camera, remaining-time readers, elapsed source (read-only digs)
+
+### Camera result
+- The owner flashed `fw/out/d7200-0104-xl-titles-hour/` (`0e0ed3df…0c8c`). The movie LV remaining time shows **`8h40m`** (owner wrote "8h40m "; the trailing blank is just the unused 6th cell of the 7-byte field). **The `h` glyph exists in text style `0x34`**: the medium-high camera risk is resolved.
+- Not yet reported: the < 1 h case (`MMmSSs`) and the text during recording.
+
+### Dig 4: other readers of the remaining time
+- **Time-like format strings in B** (scratch `tmp/fmtscan_lv.py`, refs via `tmp/adrscan_lv.py`; all are reached by `adr`, none by literal):
+  - `%02um%02us` `0x9019e888` ← `0x9019e5be` (the patched LV formatter, `FUN_9019e45c`)
+  - `%02dm%02ds` `0x9023ce60` ← `0x9023ce34`, `0x9023ceb8`: input in ms (`/1000` then `/60`), widgets `0xac8`/`0xac9`, other screen; not fed by `0x102b97f4+0xaa` or `0xef0c`/`0xef0d`. Unrelated timer (medium confidence on what it is).
+  - Others (`%02d:%02d`, `%02d:%02d:%02d`, `%02dh %02dm %02ds` at `0x90163e04`/`0x9026e164`, `%02ds`, `%dm` …) are clocks, timecodes or menu values; none reads the movie remaining field.
+- **Halfword accesses `[reg,#0xaa]` within 0x600 B after a literal load of `0x102b97f4`** (scratch `tmp/aascan_lv.py`):
+  - `0x9019e4ac` `ldrh`: the LV formatter (patched)
+  - `0x901b63bc` `strh`: **the writer** (below)
+  - `0x901b84ec`, `0x901b8512`, `0x901b860a` `ldrh` in `FUN_901b84da`: change detector against the previous copy at `0x102b98f4` (fields `+0x68`, `+0x69`, `+0xaa`, `+0xb8`, `+0xe5`, `+1`), sets redraw flags, and the low-time states (`cmp #0x1e` = 30 s, `cmp #0x3c` = 60 s). No text.
+  - Limit: derived pointers (base + k, then `[rX,#0xaa-k]`) would escape this scan. Confidence medium-high that there's no other text formatter.
+- **Remote/PTP:** `0x902614f6..0x90261514` packs `(0xef0c − 0xef0d)` ms big-endian (`rev`) into a remote/LV info packet (`[r4+0x40]`). The apps format it themselves; unaffected by the hour patch.
+- **Top LCD:** no reader found (segment display). **HDMI:** most likely the same OSD as the rear LCD; not provable statically (medium). An owner check with an HDMI monitor would settle it.
+- **Result:** the hour build covers every in-camera text of the movie remaining time (high, HDMI medium).
+
+### Dig 3: elapsed source
+- **Writer of `0x102b97f4+0xaa`** (`0x901b6396..0x901b63bc`): `r5 = prop(0xef0c)`, `r0 = prop(0xef0d)` (getter `FUN_901b160c` → `FUN_901adb5c`, bank-dependent tables, no fixed RAM address); if `r5 < r0` store `r7`, else store `uxth((r5 − r0) / 1000)` (`blx` divide). **remaining = (limit − elapsed) / 1000.**
+- **`0xef0d` = elapsed recording time in ms** (high confidence):
+  - Set at `0x90111db0..0x90111df4`: `FUN_90089100(&t)` (→ `0x90089d96`) gives the current time; capped at `[0x101f0630+0x3c]` (the limit); **rounded down to whole seconds** (`/1000`, `*1000` when there's a remainder); written with `FUN_901b08ba(0xef0d, t)` only when changed; then `0x90111880(limit, t)`.
+  - Same pattern at `0x90113280..0x901132aa` (base `0x101f06c0 − 0x90` = `0x101f0630`).
+  - Reset in `0x901118c8`: `0xef0c` re-set from `[0x101f0630+0x3c]` when changed, `0xef0d` set to 0 when non-zero (also `0xe826`/`0xe827` from `+0x40`/`+0x44`).
+- **`0xef0c` = limit in ms** (`[0x101f0630+0x3c]`); the owner's `520m05s` < the 540 min 25p cap shows it includes card space.
+- **Why not reuse `+0xaa` for elapsed:** `FUN_901b84da` drives the 30 s / 60 s low-time states from it, so elapsed there would trigger them at every clip start.
+
+### Owner's decision (2026-11-30): "auto" mode
+- **Remaining while idle, elapsed while recording**, in the same 6-char LV field (with the hour format). A side-by-side "both" would need a second widget slot (much more digging) and is dropped for now; the `i`-menu item is not needed for this.
+- **Plan:** at the writer site (`0x901b63a8..0x901b63bc`, elapsed ms in `r0`) also store elapsed seconds (`/1000` by multiply, no `blx`) in a **spare halfword** of the `0x102b97f4` struct; the LV hook picks elapsed when it's non-zero. Next dig (read-only): prove a spare halfword (struct ≤ 0x100 B, copied to `0x102b98f4` for change detection), check whether a changed elapsed value alone triggers a redraw, and confirm `r4` still holds the base at `0x9019e5ba`.
+
+### Elapsed "auto" mode: storage dig (read-only, nothing built)
+- **Site registers:** both real paths into the hour site (`0x9019e4c8`, `0x9019e4d0`) have `r4 = 0x102b97f4`; `0x9019e5b8` has no references (dead `b`).
+- **Spare halfword in `0x102b97f4`: not provable cheaply.** Scratch `tmp/structmap_lv.py` (→ `tmp/structmap_lv.txt`, 336 literal loads, linear-sweep register tracking) leaves gaps (e.g. `+0xa4..+0xa7`, `+0xf5..+0xfb`), but the main filler `0x901b5fc6..` moves its base register (`[r5,#-0x15]`, `[r5,#0x7c]` …) and ~30 calls receive the base or `+0x100` (`0x901b26b8` ×28, `0x901b6a04`, …). Gaps are not evidence. **Parked.**
+- **Cave data in B is not writable:** MMU L1 at `0x90278000`: sections `0x900..0x910` = `0x9xx0842e` (APX=1 AP=01 = privileged read-only, C=1 B=1, domain 1); RAM `0x100..0x102` = `0x1xx14426` (AP=01 = privileged RW, TEX=4 C=0 B=1). A store to a B cave word would fault unless domain 1 is manager (DACR not checked).
+- **No storage needed. The raw sources are at fixed RAM addresses:**
+  - **elapsed ms:** `FUN_90089100(&t)` = `b.w 0x90089d96`: `t = [0x100bda68 + 0x28]` = **`[0x100bda90]`**. Its sibling `FUN_90089104` (`0x90089da0`) reads `[0x100bda68+0x24]` when byte `[0x100bda68] == 1`, else calls `0x902534d8`; `0xef0d` uses `FUN_90089100`.
+  - **limit ms:** **`[0x101f0630 + 0x3c]`** (= `0xef0c`). `0xef0d = floor(min(t, limit) / 1000) * 1000`.
+  - **recording state (medium):** struct `+0x68` = `[0x102b9784 + 0x42]` (`FUN_901a3728`, stored at `0x901b638e..0x901b6394`). The stock 30 s / 60 s low-time warning in `FUN_901b84da` only fires when `+0x68 ∉ {0, 3}`, so that's very likely "recording". `FUN_901a3730` has the same {0, 3} test plus extra states.
+- **Proposed hook (one site, the existing hour cave):** if `[r4+0x68] ∉ {0, 3}`: `e = min([0x100bda90], [0x101f0630+0x3c]) / 1000` (umull by `0x10624dd3`, `>> 38`; addresses by `movw`/`movt`, no literal pool, no `blx`), format `e` with the hour format; else format the remaining time as now. Redraws: during recording the remaining value changes every second, so the field is redrawn every second (the change detector), and the elapsed read at draw time is current.
+- **Open (camera only):** `+0x68` values while idle, recording and right after stop; whether `[0x100bda90]` is ever stale. The first second of a clip shows `0m00s`-style elapsed or remaining depending on when `+0x68` flips.
+
+## 2026-11-30: auto-mode time field built (`xl-titles-hourauto`)
+
+- **Owner's choice:** hours always two digits (`01h23m`, full 6 chars). Auto mode: remaining while idle, elapsed while recording.
+- **Built:** `fw/out/d7200-0104-xl-titles-hourauto/` (SHA256 `083f7e45…56a7`, NOT flashed). The spec is `D7200_0104_hq64_co64b_xl_titles_hourauto.json` (pinned, base `xl_titles`), and the source is `tools/cave/d7200_0104_hourauto.S`.
+  - It replaces the hourfield patch: same site `0x9019e5ba`, cave `0x90277800..0x902778bc` (188 B).
+- **Hook logic:**
+  - If `[r4+0xb8] == 0` and `[r4+0x68] ∉ {0,3}`: show elapsed = `min([0x100bda90], [0x101f0630+0x3c]) / 1000` (umull magic), capped at 65 535 s.
+  - Otherwise show stock remaining `r3:r1`.
+  - Format: `%02uh%02um` from 60 min up, else `%02um%02us`.
+- **New stock detail:** the site is also reached from `0x9019e4c8` when `[+0xb8] != 0`. In that state r9 stays 0, so stock shows `00m00s`. The hook keeps stock text there.
+- **Checks:**
+  - mkspec PASS
+  - build gates PASS
+  - selftest ALL PASS (gate 5 covers the new spec)
+  - emutest 47/47
+  - `tmp/hourtest/hourauto_emu.py`: 292 157/292 157. It covers idle, `+0xb8`, every elapsed second, other state values, the limit cap, and no RAM writes.
+  - Control on `xl-titles-hour`: FAIL 99 409/292 157 (expected).
+- **Open (camera):**
+  - whether `+0x68 ∉ {0,3}` really means recording
+  - the switch timing at start/stop

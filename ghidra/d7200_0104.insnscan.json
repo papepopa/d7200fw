@@ -1,0 +1,10 @@
+{
+  "comment": "Each fn_* range is entry..entry+2 so Thumb pointers (entry|1) are caught too.",
+  "ranges": [
+    {"name": "video_rec_table",  "start": "0x902ccd8c", "end": "0x902ccff4"},
+    {"name": "table_literal",    "start": "0x90250518", "end": "0x9025051c"},
+    {"name": "fn_record_copy",   "start": "0x902504d2", "end": "0x902504d4"},
+    {"name": "fn_gop_getter",    "start": "0x902504f4", "end": "0x902504f6"},
+    {"name": "fn_index_mapper",  "start": "0x90250426", "end": "0x90250428"}
+  ]
+}

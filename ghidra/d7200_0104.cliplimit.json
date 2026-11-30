@@ -1,0 +1,2 @@
+{"comment": "Movie clip limits: reader of the max-length table 0x902fdd98, the 0x902fde10 table, and callers of remaining-time / size-estimate.",
+ "ranges": [], "funcs": ["0x901119a2", "0x9011355a", "0x901139a4", "0x901137d8", "0x901138f4", "0x901139e0", "0x90111a36"]}

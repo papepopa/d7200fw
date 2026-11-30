@@ -1,0 +1,49 @@
+# --- Nikon firmware and everything derived from it: never in git ---------------
+# Original packages and Nikon's updater .exe (copyright Nikon; download them yourself)
+fw/orig/
+# Decoded firmware blocks
+fw/dec/
+# Built firmware packages (contain the whole Nikon firmware). Only each build's README stays.
+fw/out/**/*.bin
+fw/out/**/diff-report.md
+*.bin
+*.exe
+# Ghidra project (holds the full disassembled firmware)
+ghidra/proj/
+*.gpr
+*.rep/
+
+# --- Local scratch, build work dirs, logs --------------------------------------
+# mkspec.py work dirs (tmp/cave-build, tmp/titles-build, ...), Ghidra dumps, logs
+tmp/
+*.log
+*.err
+*.o
+*.flat
+*.lst
+
+# --- Third-party clone (clone it yourself, see README) --------------------------
+tools/nikon-firmware-tools/
+
+# --- Test videos and other media -----------------------------------------------
+*.MOV
+*.mov
+*.MP4
+*.mp4
+*.NEF
+*.JPG
+*.jpg
+
+# --- Private working notes ------------------------------------------------------
+notes/handover.md
+
+# --- Python / editors / OS ------------------------------------------------------
+__pycache__/
+*.pyc
+.venv/
+.vscode/
+.idea/
+.claude/
+*.swp
+*~
+.DS_Store

@@ -1,0 +1,6 @@
+{
+  "comment": "Functions that load 20-200 M round constants; decompile to rule out bitrate clamps.",
+  "ranges": [],
+  "funcs": ["0x10018544", "0x10018c70", "0x90021ce6", "0x90075d94", "0x90076604",
+            "0x900af5ea", "0x900d0628", "0x900d0a0e", "0x900e7c76", "0x9017c35a", "0x910f6a88"]
+}

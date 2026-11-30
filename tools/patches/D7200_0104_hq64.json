@@ -1,0 +1,59 @@
+{
+  "model": "D7200",
+  "version": "1.04",
+  "base_file": "D7200_0104.bin",
+  "base_sha256": "68cc80ff6308ab1b8cd05d3d13efee5637a0abb384996e60d5e17ffe894e8cec",
+  "expected_sha256": "1299ab8a484951a523fc46232ffbd474796fdc116ce72a2445525717bd95d250",
+  "source": "Port of Nikon-Patch D5300 1.03 / D3300 1.02 'Video 1080 HQ 64mbps Bit-rate'. D7200 analysis: notes/findings.md.",
+  "notes": "The D7200 keeps frame size, frame rate, GOP length and max/avg bitrate in ONE table of 22 x 28-byte records at B+0x2acd8c (0x902ccd8c). Even records are High quality, odd are Normal. This patch raises max/avg to 64/60 Mbps for the 7 High-quality records reachable from the movie menu, the same values the Nikon-Patch D5300/D3300 patch uses. All readers (encoder config, remaining time, size estimate, max-bitrate getter) go through this one table, so no second table needs patching.",
+  "patches": [
+    {
+      "name": "Video HQ 64mbps Bit-rate (D7200 port)",
+      "block": "b1230_104.bin",
+      "changes": [
+        {
+          "offset": "0x2acd9c",
+          "orig": "80de8002c00e1602",
+          "new": "0090d00300879303",
+          "why": "record 0 (1920x1080 59.94p (1.3x crop), High quality): max/avg 42/35 -> 64/60 Mbps"
+        },
+        {
+          "offset": "0x2acdd4",
+          "orig": "80de8002c00e1602",
+          "new": "0090d00300879303",
+          "why": "record 2 (1920x1080 50p (1.3x crop), High quality): max/avg 42/35 -> 64/60 Mbps"
+        },
+        {
+          "offset": "0x2ace0c",
+          "orig": "00366e01002d3101",
+          "new": "0090d00300879303",
+          "why": "record 4 (1920x1080 29.97p, High quality): max/avg 24/20 -> 64/60 Mbps"
+        },
+        {
+          "offset": "0x2ace44",
+          "orig": "00366e01002d3101",
+          "new": "0090d00300879303",
+          "why": "record 6 (1920x1080 25p, High quality): max/avg 24/20 -> 64/60 Mbps"
+        },
+        {
+          "offset": "0x2ace7c",
+          "orig": "00366e01002d3101",
+          "new": "0090d00300879303",
+          "why": "record 8 (1920x1080 23.976p, High quality): max/avg 24/20 -> 64/60 Mbps"
+        },
+        {
+          "offset": "0x2aceb4",
+          "orig": "00366e01002d3101",
+          "new": "0090d00300879303",
+          "why": "record 10 (1280x720 59.94p, High quality): max/avg 24/20 -> 64/60 Mbps"
+        },
+        {
+          "offset": "0x2aceec",
+          "orig": "00366e01002d3101",
+          "new": "0090d00300879303",
+          "why": "record 12 (1280x720 50p, High quality): max/avg 24/20 -> 64/60 Mbps"
+        }
+      ]
+    }
+  ]
+}
