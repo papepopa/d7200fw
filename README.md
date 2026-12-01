@@ -83,7 +83,7 @@ Not in git (see `.gitignore`):
 
 ## Requirements
 
-Tested on Arch Linux. Versions are the ones used; nearby versions likely work.
+Tested on Arch Linux (btw). Versions are the ones used; nearby versions likely work.
 
 | Tool | Used for | Version used |
 |---|---|---|
