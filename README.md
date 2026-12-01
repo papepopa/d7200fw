@@ -1,4 +1,4 @@
-# d7200fw: firmware patches for the Nikon D7200 (C 1.04)
+# d7200fw: Nikon D7200 firmware patches (C 1.04)
 
 Tools, patch sources and notes for modifying the **Nikon D7200** camera firmware **C 1.04**. Most of the work is about movie recording:
 
