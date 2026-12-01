@@ -25,7 +25,7 @@ Tools, patch sources and notes for modifying the **Nikon D7200** camera firmware
 - **Check what you flash.** Before flashing anything:
   - compare its SHA256 with the build's README
   - read that README's **confidence**, **test plan** and **how to revert** sections
-- **Some builds are known bad.** The specs for the builds marked "don't flash" in the table below are kept for history.
+- **Some builds are known bad.** The specs for the builds marked "don't flash again" or "don't use" in the table below are kept for history.
 - **Normal firmware-update precautions apply:**
   - Use a fully charged battery.
   - Never turn the camera off, open the card door or remove the battery during an update.
@@ -33,7 +33,7 @@ Tools, patch sources and notes for modifying the **Nikon D7200** camera firmware
   - Follow Nikon's official instructions for the update procedure.
 - **Plan your way back first.** The camera accepted repeated packages with version 1.04 during this work, which is how builds were swapped and reverted. Nikon's original 1.04 package is the way back to stock (that exact step wasn't tested here).
 - **Not covered:** in-camera playback of clips > 4 GiB, HDMI output, and other camera functions. They aren't tested, or only lightly.
-- **AI-generated code (see [AI disclosure](#ai-disclosure)).** Review it before trusting it with your camera.
+- **AI was used to generate code (see [AI disclosure](#ai-disclosure)).** Review it before trusting it with your camera.
 
 ---
 
@@ -41,17 +41,19 @@ Tools, patch sources and notes for modifying the **Nikon D7200** camera firmware
 
 Each build's `README.md` is under `fw/out/<build>/`: what it changes, the checks it passed, confidence, the test plan and how to revert. The firmware package itself is **not** in git; rebuild it from its spec (see [Building a package](#building-a-package)). A rebuild is byte-identical, and the spec's `expected_sha256` proves it.
 
+The "NOT camera-tested" notes inside the specs and the `.S` source headers were written at build time. They stay as they are because each pinned spec records its source's SHA256. The current status is the table below and each build's README.
+
 | Build | Spec (`tools/patches/`) | Contents | Status on the test camera |
 |---|---|---|---|
-| `d7200-0104-xl-titles-hourauto` | `D7200_0104_hq64_co64b_xl_titles_hourauto.json` | HQ64 + co64 v2b + FAT32 guard + xl clips (≤ 9 h) + titles + time field auto mode (`01h23m`; elapsed while recording) | **Flashed, works.** The field switches with about 1 s lag at start/stop. |
+| `d7200-0104-xl-titles-hourauto` | `D7200_0104_hq64_co64b_xl_titles_hourauto.json` | HQ64 + co64 v2b + FAT32 guard + xl clips (≤ 9 h) + titles + time field auto mode (`01h23m`; elapsed while recording) | **On the camera, works.** The field switches with about 1 s lag at start/stop. |
 | `d7200-0104-xl-titles-hour` | `D7200_0104_hq64_co64b_xl_titles_hour.json` | Same, but the time field shows remaining time only (`8h40m`) | Flashed, works |
 | `d7200-0104-xl-titles` | `D7200_0104_hq64_co64b_xl_titles.json` | HQ64 + co64 v2b + FAT32 guard + xl clips + titles | Flashed (shown `520m05s` remaining, confirming the xl table) |
 | `d7200-0104-long-titles` | `D7200_0104_hq64_co64b_long_titles.json` | HQ64 + co64 v2b + FAT32 guard + 1.89× clips + titles | Flashed, tests 1–3 passed |
-| `d7200-0104-co64b-titles-normal` | `D7200_0104_hq64_co64b_normal_titles.json` | co64 v2b with stock clip limits | Not flashed |
+| `d7200-0104-co64b-titles-normal` | `D7200_0104_hq64_co64b_normal_titles.json` | co64 v2b with stock clip limits | Flashed (its v2b fix is camera-proven through `long-titles`) |
 | `d7200-0104-hq64mbps` | `D7200_0104_hq64.json` | HQ 64 Mbps only | Flashed, works (stock 4 GiB issue at 64 Mbps: clips wrap past 4 GiB) |
-| `d7200-0104-hq64-titles` | `D7200_0104_hq64_titles.json` | HQ64 + titles | Superseded |
-| `d7200-0104-co64-titles`, `-co64-titles-normal` | `D7200_0104_hq64_co64*.json` | co64 **v1** | **Don't flash.** It has the co64 write bug (corrupts clips > 4 GiB). |
-| `d7200-0104-hq64-cap8` | `D7200_0104_hq64_cap8.json` | 8-minute cap experiment | **Don't flash** (obsolete, wrong premise) |
+| `d7200-0104-hq64-titles` | `D7200_0104_hq64_titles.json` | HQ64 + titles | Flashed, superseded |
+| `d7200-0104-co64-titles`, `-co64-titles-normal` | `D7200_0104_hq64_co64*.json` | co64 **v2a** | Flashed; **don't flash again.** It has the co64 write bug (corrupts clips > 4 GiB; camera-confirmed). |
+| `d7200-0104-hq64-cap8` | `D7200_0104_hq64_cap8.json` | 8-minute cap experiment | Flashed; **don't use** (obsolete, wrong premise; the 8:00 stop wasn't checked) |
 
 `D5300_0103.json` and `D3300_0102.json` are not D7200 builds. They reproduce the Nikon-Patch web tool's output byte for byte and serve as the pipeline's reference check (selftest gate 5).
 
@@ -215,11 +217,11 @@ python3 -I tests/hourauto_emu.py fw/out/d7200-0104-xl-titles-hourauto/D7200_0104
 
 ## AI disclosure
 
-Most of this repository was written by an AI: **Claude Opus 5.5** (Anthropic), working in Claude Code under a human owner's direction. That covers the firmware analysis, the patch assembly, the tools, the tests, the notes and this README.
+AI has been used to generate code and documentation in this repository: **Claude Opus 5.5** (Anthropic), working in Claude Code under a human owner's direction.
 
 - **The human owner:** set the goals, made every design decision, reviewed the results, and did all flashing and camera testing.
 - **The AI:** never flashed anything and had read-only access to the camera's card.
-- The documented checks (gates, emulator tests, pinned hashes) exist because AI-written code needs independent verification. They don't replace your own review.
+- The documented checks (gates, emulator tests, pinned hashes) exist because generated code needs independent verification. They don't replace your own review.
 
 ## License
 

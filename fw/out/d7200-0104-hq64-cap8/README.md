@@ -4,7 +4,7 @@
 
 The 64 Mbps High-quality patch (identical to `fw/out/d7200-0104-hq64mbps/`, which is flashed and working), plus a **max clip length of 8 minutes** for the same 7 High-quality modes. The camera then stops every HQ take itself before the file can reach 4 GiB, so the 4 GiB trap can't happen.
 
-**Status: built 2026-11-30, NOT flashed, ready for human review.**
+**Status: built 2026-11-30. Flashed by the owner anyway (reported 2026-12-01).** Whether it stopped at 8:00 wasn't recorded. It is still obsolete (see above): don't use it as a revert target.
 
 This is the interim fix. The real fix for > 4 GiB files (`co64`) is designed but not built. See `notes/findings.md`.
 

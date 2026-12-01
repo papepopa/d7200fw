@@ -9,7 +9,7 @@
   - test 3, 25p mic on (`DVC_3949`: 32:20, 11.5 GB, 0 `co64` mismatches in 4 042 + 4 042 chunks, both tracks 1939.800 s, the tail decodes)
   - in-camera delete of a > 4 GiB file (`DVC_3949`): the freed clusters match exactly (no `fsck` run)
 - **Partly done:** test 5. A short clip plays in-camera (`DVC_3945`), and a FAT32 card shows 8m08s at 1080p60 (the guard's design value), but an actual FAT32 stop just under 4 GiB hasn't been recorded.
-- **Superseded by** `d7200-0104-xl-titles` (very likely flashed by the owner at the end of 2026-11-30; this build is its revert target).
+- **Superseded by** `d7200-0104-xl-titles` (flashed by the owner, confirmed 2026-12-01; this build is its revert target).
 
 This is `d7200-0104-co64b-titles-normal` (the co64 write fix) plus a re-split of the per-clip index memory, so every movie mode records about **1.89× longer** before the index is full.
 

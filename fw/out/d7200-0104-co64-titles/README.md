@@ -1,6 +1,6 @@
 # D7200 1.04: HQ 64 Mbps + co64 v2 (> 4 GiB files, long HQ clips) + menu titles ":3"
 
-**Status: built 2026-11-30, NOT flashed, NOT camera-tested, ready for human review.**
+**Status: built 2026-11-30. Flashed by the owner 2026-11-30 (on the camera before `long-titles`). Has the co64 write bug: don't flash it again.** Camera-confirmed on `DVC_3944.MOV` (29:59 at 1080p59.94, 12.6 GiB): 3 584 of the 3 595 `co64` entries were junk, so clips over 4 GiB don't play. Clips under 4 GiB (`stco`) are unaffected. Fixed by v2b in `co64b-titles-normal` and `long-titles`.
 
 This is the first build that changes the live recording path. Test it with a card that holds nothing you need.
 

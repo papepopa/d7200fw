@@ -1,8 +1,8 @@
 # D7200 1.04: HQ 64 Mbps + co64 v2 + long clips (High AND Normal quality) + menu titles ":3"
 
-**Status: built 2026-11-30, NOT flashed, ready for human review.**
+**Status: built 2026-11-30. Flashed by the owner (reported 2026-12-01). Has the same co64 write bug as `co64-titles`: don't flash it again.** Clips over 4 GiB get a broken `co64` table (camera-confirmed on `DVC_3944.MOV` with `co64-titles`, the same co64 code). The fixed equivalent is `co64b-titles-normal`.
 
-This is the build `d7200-0104-co64-titles` (flashed 2026-11-30, camera test in progress) with one change: **every slot of the clip-length table** is raised, Normal quality included.
+This is the build `d7200-0104-co64-titles` (flashed 2026-11-30; it has the co64 write bug, camera-confirmed on `DVC_3944.MOV`) with one change: **every slot of the clip-length table** is raised, Normal quality included.
 
 ## Files
 
@@ -47,6 +47,6 @@ Everything else: see `fw/out/d7200-0104-co64-titles/README.md`.
 
 ## How to revert
 
-- **Previous build (the one flashed now):** `fw/out/d7200-0104-co64-titles/D7200_0104.bin` (`ff139142…4b20`).
+- **Previous build:** `fw/out/d7200-0104-co64-titles/D7200_0104.bin` (`ff139142…4b20`).
 - **HQ64 only:** `fw/out/d7200-0104-hq64mbps/D7200_0104.bin` (`1299ab8a…d250`).
 - **Stock:** `fw/orig/D7200_0104.bin`.

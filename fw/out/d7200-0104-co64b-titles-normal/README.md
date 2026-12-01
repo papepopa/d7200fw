@@ -1,6 +1,6 @@
 # D7200 1.04: HQ 64 Mbps + co64 v2b (co64 write fix) + long clips (High + Normal) + menu titles ":3"
 
-**Status: built 2026-11-30, NOT flashed, ready for human review.**
+**Status: built 2026-11-30. Flashed by the owner (reported 2026-12-01).** No camera results were recorded for this build on its own. Its v2b fix is camera-proven through `long-titles`, which carries the same fix (`DVC_3947`, `DVC_3949`: 0 `co64` mismatches in both tracks).
 
 This is `d7200-0104-co64-titles-normal` with **one fix**: the `co64` chunk-offset table of clips over 4 GiB is now written correctly. Clip lengths are unchanged (108 000-frame limit). For the longer-clip build, see `d7200-0104-long-titles`.
 

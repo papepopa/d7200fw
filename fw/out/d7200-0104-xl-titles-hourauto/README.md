@@ -1,6 +1,6 @@
 # D7200 1.04: `xl-titles` + movie time field in "auto" mode (remaining idle, elapsed recording, `01h23m`)
 
-**Status: built 2026-11-30, NOT flashed, ready for human review.**
+**Status: built 2026-11-30. Flashed by the owner 2026-11-30, and it works** (the build on the camera, confirmed by the owner 2026-12-01): remaining time while idle, elapsed while recording, about 1 s lag at start/stop (accepted).
 
 This is `d7200-0104-xl-titles` plus one UI patch. It **replaces** the `xl-titles-hour` patch at the same site and cave, so it's an alternative to `xl-titles-hour`, not an addition to it. The movie live-view time widget now shows:
 
@@ -83,7 +83,7 @@ This is `d7200-0104-xl-titles` plus one UI patch. It **replaces** the `xl-titles
 
 - **Code path and formatting:** high. It's emulated on every remaining value and every elapsed second. The frame, registers and RAM are checked.
 - **Display (`h` glyph, 6 chars):** high. `xl-titles-hour` already showed `8h40m` on the camera, and stock draws 6-char texts here (`59m59s`).
-- **That "recording" is detected right:** **medium.** This is the main thing to check on the camera.
+- **That "recording" is detected right:** **medium.** This is the main thing to check on the camera. **Confirmed on the camera for normal start/stop** (2026-12-01).
   - `[0x102b97f4+0x68] ∉ {0,3}` = recording comes from Nikon's low-time warning code, which only warns in that state. It isn't proven.
   - **If it's wrong**, the field shows elapsed or remaining at the wrong moment: e.g. remaining all the time (looks like `xl-titles-hour` with `0`-padded hours), or elapsed `00m00s` while idle.
   - **What it can't do:** the patch only reads memory and only changes this text, so it can't affect recording.

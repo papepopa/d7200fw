@@ -2,7 +2,7 @@
 
 The 64 Mbps High-quality patch (identical to `fw/out/d7200-0104-hq64mbps/`, which is flashed and working), plus **" :3" after the 8 menu titles in English and German**.
 
-**Status: built 2026-11-30, NOT flashed, ready for human review.**
+**Status: built 2026-11-30. Flashed by the owner (reported 2026-12-01).** No camera results were recorded for this build on its own. Superseded by the co64 builds, which carry the same titles patch.
 
 Not included: the 8-minute cap (`d7200-0104-hq64-cap8`) and co64. So the HQ 4 GiB trap from the HQ64 build is still there: keep HQ takes under 8 min.
 

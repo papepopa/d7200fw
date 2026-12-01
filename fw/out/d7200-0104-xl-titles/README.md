@@ -1,8 +1,8 @@
 # D7200 1.04: HQ 64 Mbps + co64 v2b + ~4× longer clips (6-block writer struct) + menu titles ":3"
 
-**Status: built 2026-11-30, NOT flashed, ready for human review.**
+**Status: built 2026-11-30. Flashed by the owner (confirmed 2026-12-01).** It showed `520m05s` remaining at 25p, which only this build family can show. Its test plan items below weren't reported one by one; the later `xl-titles-hour` / `-hourauto` builds sit on top of it and work. Superseded by `xl-titles-hourauto`.
 
-This is `d7200-0104-long-titles` (on the camera now) with a bigger per-clip index: the writer struct grows from `0x3ed800` (3.93 MiB) to **`0xf2b800` (15.2 MiB)**, so every movie mode records about **4× longer** before the index is full. This is "3b" in the notes; the owner chose the 6-block size.
+This is `d7200-0104-long-titles` (flashed and camera-tested) with a bigger per-clip index: the writer struct grows from `0x3ed800` (3.93 MiB) to **`0xf2b800` (15.2 MiB)**, so every movie mode records about **4× longer** before the index is full. This is "3b" in the notes; the owner chose the 6-block size.
 
 ## Files
 
@@ -15,7 +15,7 @@ This is `d7200-0104-long-titles` (on the camera now) with a bigger per-clip inde
 
 ## New clip limits (High and Normal quality, all 30 slots)
 
-| Frame rate | Stock HQ | `long-titles` (on camera) | **This build** |
+| Frame rate | Stock HQ | `long-titles` (flashed) | **This build** |
 |---|---|---|---|
 | 59.94p | 10:00 | 56:40 | **3:48:30** |
 | 50p | 10:00 | 67:50 | **4:33:50** |
@@ -99,7 +99,7 @@ This is `d7200-0104-long-titles` (on the camera now) with a bigger per-clip inde
 
 ## How to revert
 
-- **Previous known-good:** `d7200-0104-long-titles` (SHA256 `4253cf4b…b39b`, on the camera now).
+- **Previous known-good:** `d7200-0104-long-titles` (SHA256 `4253cf4b…b39b`, flashed and camera-tested).
 - **Fix only, old lengths:** `d7200-0104-co64b-titles-normal` (`9e66287d…225c`).
 - **Smaller fallbacks** (not built): 4 blocks (`0xa1d000`, ~2.5×) or 3b-lite (`0x50e800`, 0 extra memory, ~1.29×).
 - Clips already recorded are unaffected either way.

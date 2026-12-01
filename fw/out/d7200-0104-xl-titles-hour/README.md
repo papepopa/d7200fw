@@ -1,8 +1,8 @@
 # D7200 1.04: `xl-titles` + hour field on the movie remaining-time display (`8h40m`)
 
-**Status: built 2026-11-30, NOT flashed, ready for human review.**
+**Status: built 2026-11-30. Flashed by the owner 2026-11-30, and it worked:** the movie LV remaining time showed `8h40m`. Superseded by `xl-titles-hourauto` (same site and cave).
 
-This is `d7200-0104-xl-titles` (very likely on the camera now) plus one small UI patch. The movie live-view remaining-time widget now shows hours while 1 h or more remains:
+This is `d7200-0104-xl-titles` (flashed) plus one small UI patch. The movie live-view remaining-time widget now shows hours while 1 h or more remains:
 
 | Remaining | `xl-titles` (stock formatter) | **This build** |
 |---|---|---|
@@ -65,7 +65,7 @@ This is `d7200-0104-xl-titles` (very likely on the camera now) plus one small UI
 ## Confidence
 
 - **Code path and formatting:** high. It's emulated on every possible input, and the stock frame and registers are respected.
-- **That it looks right on the camera:** medium-high. The one thing I couldn't check statically is whether the font of this widget (text style `0x34`) has an **`h`** glyph.
+- **That it looks right on the camera:** medium-high. The one thing I couldn't check statically is whether the font of this widget (text style `0x34`) has an **`h`** glyph. **Resolved on the camera: it showed `8h40m`.**
   - Stock only ever draws digits, `m`, `s` and `-` here.
   - Other widgets on the same screen draw letters (`K`, `k`, `X`), but with other styles.
   - If `h` is missing, I'd expect a gap or box where the `h` should be (cosmetic). I can't rule out other renderer behaviour for an unknown glyph, but every UI string goes through the same generic renderer.

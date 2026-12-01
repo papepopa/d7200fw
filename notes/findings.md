@@ -1296,3 +1296,132 @@ Ghidra queries: `tmp/q-imenu1.json` → `tmp/deep36/`. Strings dump: `tmp/string
   - to `tests/` (paths fixed; all re-run PASS): `emutest.py` (47/47), `ucshim.py`, `layouttest.py` (from `tmp/idx3/`, PASS), `hourfmt_emu.py` (65 536/65 536), `hourauto_emu.py` (292 157/292 157)
   - the other 30 analysis scripts to `scratch/`
   - Older entries in this log still say `tmp/<name>.py`. `tmp/idx2/layouttest.py` and `tmp/idx2/emutest_before.py` stayed and no longer find `ucshim`.
+
+## 2026-12-01: focus peaking feasibility (read-only)
+
+Goal (owner): a reliable in-focus aid in movie live view for a manual-focus Rokinon 135 mm f/2 at 25p/50p, before and during recording. Nothing built or patched. Scratch: `tmp/fp_tasks.py` (every Thumb `blx` to the task-create `0x9015e450` + its name), `tmp/fp_strings_b.txt`, `tmp/q-fp1..8.json` → `tmp/deep-fp1..8/`.
+
+### Verdict (ranked by value / risk)
+| Option | Verdict | Confidence |
+|---|---|---|
+| **(A') focus meter computed by our own code** from a small window (e.g. 128×64 px) of the LV image, shown as a bar or number | **Best candidate, but not feasible yet.** Cheap on CPU; it's blocked on two unknowns: the live LV buffer address per frame, and a ≥ 5 Hz hook. 2–4 more dig rounds; chance they pan out **~30–40 %** | medium on the blockers, low on the outcome |
+| **(A) focus meter from the contrast-AF values** | **Not feasible as asked:** the raw evaluation values weren't located. Even if found, they're likely only computed while AF runs (unverified), which a manual lens never triggers. (A') needs neither | medium |
+| **(C) smaller helpers** | Auto-magnify: **not possible**, since a manual lens gives no focus-ring signal. Bigger magnification: not dug. Stock magnify during recording: an owner check costs nothing | high (auto), — (rest) |
+| **(B) true peaking overlay** | **Not feasible under the current rules, and high risk even with rule changes:** no per-frame CPU hook found, no free RAM, the overlay owner and its sync are ARM/indirect calls, and ~20–40 % of a core at 25p/50p (estimate below) | medium-high |
+
+### Q1: no dormant peaking (high)
+- **UI strings** (`tmp/strings_en.txt`, 2 012 English ids): nothing for peaking, focus aid or zebra. The closest:
+  - **Color sketch** effect (ids 1176/1177; help 1648 "The camera detects outlines and adds color … Adjust settings during live view"; settings 1831 "Vividness", 1832 "Outlines")
+  - retouch **Color outline** (1175)
+  - "Highlight display" (1391) is playback blinkies
+- **ASCII in B:** `COLOR SKETCH`, `COLOR OUTLINE`, `SHARPENING`, `CONTRAST`. No peak/edge/focus-aid names. **A block:** a separate small MCU with its own kernel (`eventflag`, `mailbox`); not the LV image path.
+- **C++ RTTI in B** (`0x910991b8..`): `ImageCalc::CMipuEdge{,Lv,Still}`, `CMipuApertureEdge{,Lv,Still}`, `CMipuMain{Lv,Mv,Still}`, `CMipuDebayerLv`, `CMipuNRLv` … These compute **ISP parameters** (sharpening = "aperture edge", NR, debayer) for LV, movie (`Mv`) and stills. They're edge *enhancement* settings, not an edge map the CPU can read. Whether the ISP can write an edge map anywhere: not shown (low).
+- So the hardware has an edge filter (sharpening, and the Color sketch effect), but no hidden peaking feature or UI. Nikon's manual says Color sketch movies play back as a slide show of stills (from memory, not checked in firmware), which hints the sketch path isn't real-time.
+
+### Q2: the live-view image (partly found)
+- **Display API** (all Thumb, `bl`-callable):
+  - device 1 = rear LCD, device 2 = HDMI (`FUN_901a1908()` = HDMI active)
+  - 4 layers per device. Layer kinds (bytes at `0x902ccbbc`): 0, 1 = image layers (descriptor with up to 9 fields, format codes from `0x902ccbcc`); 2, 3 = bitmap layers (addr, width, height, pitch)
+  - lock `FUN_90110424(dev, layer, kind, &desc)` → descriptor via `FUN_90110352`; commit `FUN_9011059c(dev, layer, &desc, rect)`; unlock `FUN_901104e2`
+  - commit and unlock post to the display driver (`FUN_9010f01e` → `FUN_9010cbe8(4, dev, layer, …)`) and **wait for its answer**
+  - current layer object: `FUN_9010ff98(dev, layer)` = `[FUN_9010f9da(layer, dev) + 8]`
+- **LCD image layer = 640×424** (`0x280`×`0x1a8`); the HDMI image is scaled to 1920×1080 (`0x780`/`0x438`). Source: the blit setup in `FUN_9006ac24`.
+- **Format:** layer 0's clear in `FUN_901a8bfc` writes 32-bit words of Y=0 / Cb=Cr=`0x80` (`FUN_901a8052(…, 0x8080)`), so it's **packed YCbCr 4:2:2, 2 px per word** (medium).
+- **`CapDspLVCont` (task body `FUN_9006ac24`) is NOT the live feed** (medium-high), even though it locks layer 0 and blits 640×424 / 1920×1080 images with the 2D engine (`FUN_901fcd3a` → `FUN_90135b24` submit, `FUN_901fd0e2` wait). Its mailbox (`0x103b6670`) is fed by the still-capture module (context `0x100d2f74`, events `0x20000814`, `0x90072098`); its siblings are `CapWrtC`/`CapWrtP`; messages are ≥ 0x8dc-byte capture jobs; and it arms a 1000 ms timer after each image. It shows **captured stills during LV**.
+- **LV memory:** at LV start `FUN_900e99ca` carves a **146 MiB class 0x11 sub-pool** (`0x926d000`, 28 blocks of `0x53ac00`) from class 0x12. The only class 0x11 allocation (`0x900e9c70`) takes `0x310600` / `0x324d80` / `0x376580` / `0x38c700` B, chosen by the mode byte `[+0x9c]`. These don't factor into one clean frame size (several planes + padding?), so the LV resolution, stride and buffer count stay **unknown**.
+- **Not found:** who writes the live frames, and who swaps layer 0 per frame. Most likely the ISP/resizer DMA writes the display buffers and the CPU only flips addresses in an ISR or driver (ARM-side), so there may be **no per-frame CPU task at all** (low-medium). No small thumbnail/preview buffer found. The 640×424 layer-0 image itself is the smallest known candidate, if its address can be read from the layer descriptor (`FUN_9010ff98(1, 0)`) while LV runs: the key open question for (A').
+- **MMU (static L1 at `0x90278000`):**
+  - RAM `0x10000000–0x11ffffff`: cached write-back
+  - **RAM `0x12000000–0x4fffffff`: Normal non-cacheable** (TEX=1 C=0 B=0)
+  - **`0xc0000000–0xffffffff`: a cached alias of physical `0x10000000–0x4fffffff`**
+  - strongly-ordered IO at `0x98000000–0xafffffff`, `0xb80`, `0xbc0`, `0xbe0`
+  - So big pools (if above `0x12000000`, as the 344 MiB class 0x12 must be) are **uncached** in their normal view: reading DMA-written frames is coherent but slow. The cached alias would need `DCIMVAC` per line, risky if any code uses that alias.
+
+### Q3: contrast-AF evaluation (not found)
+- **AF result path:** the LV control dispatcher `FUN_90146250` (context `0x100a3a84`) builds a 0x160-byte AF info block on its stack and posts it as message `0x20002001` (`0x90146420`). The task **`AF_AREA`** (created at `0x901b3142`, entry `0x901b2fa8`, context `0x100a7c58`) copies it to `0x1019aa08` (`0x901b3148`) and redraws the AF frame from bytes `+0x158..+0x15c`.
+- The bytes `+0x159..+0x15c` come from `FUN_9017340c` / `FUN_90174618` / `FUN_90170f72` / `FUN_90173412`, which are **settings/state getters**, not evaluation values.
+- `FUN_90047e02` (called from the same dispatcher) is the **face/subject tracker** (35 slots of x, y, size with hysteresis), not contrast AF.
+- The raw contrast evaluation (ISP statistics) **wasn't located**, so its storage, rate, and whether it runs in MF or while recording are all unknown. Next lead, if wanted: the jump table of `FUN_90146250` (`0x90078d5e`, Ghidra lost it) and the other cases of its message switch.
+
+### Q4: overlay drawing (found)
+- **Primitives:**
+  - text: `FUN_9019ced6` → `FUN_901a8e74` (known)
+  - **rectangle fill, 32 bpp:** `FUN_901a8052(base, x0 | y0<<16, x1 | y1<<16, pitch_px, [sp] colour)` (Thumb; plain `stm` loop, byte-swapped colour)
+  - byte fill through the 2D engine: `FUN_901a86b4` → `FUN_901fcf62`
+  - layer clear: `FUN_901a8bfc`
+  - shapes: a **vector renderer object** `[0x90216794]` = `0x100bcba0` (vtable `+4` shape, `+8`, `+0xc` blit to target, `+0x10` **cache clean (addr, size)**, `+0x18` fill), used by the AF frame drawer `FUN_901e5732`. All of these are **indirect calls** (forbidden by mkspec)
+- **Who draws where:** `AF_AREA` draws the AF frame on **layer 3** of device 1, and of device 2 when HDMI is on. It locks with `FUN_90110424(dev, 3, 6, …)`, draws, calls `+0x10` to clean the cache, then unlocks (`0x901b2ef4..0x901b2f94`).
+- **Format and buffering:** layer 3 is 32 bpp with alpha (the `0x8080`/`0xff` clears suggest it: medium). Palette: none seen for 32 bpp. Double buffering: unknown. The lock checks that the caller's buffer is the current one (`FUN_9010ff98`), and the commit waits for the driver.
+- **While recording:** yes. The time field (1 Hz) and the AF frame both redraw during recording.
+
+### Q5: timing and CPU
+- **Hooks:**
+  - known periodic: the LV overlay item handlers (`0x9033c490` table; the time field `FUN_9019e45c` redraws on change, **1 Hz while recording**: too slow for a meter unless forced)
+  - event-driven: `AF_AREA` (flags `0x7ff`, `0x901b2fc8`), the LV control dispatcher `FUN_90146250`
+  - **no per-LV-frame CPU callback found** (see Q2)
+- **CPU:** ARMv7-A with MP extensions (20 `MPIDR` reads; by-address cache ops `DCCIMVAC`/`DCIMVAC`/`DCCMVAC` in `0x910ee…`). Clock not found (the kernel clock init names 400/200/50/48 MHz).
+- **Estimates** (assumptions: one core at **400 MHz** (halve the times if 800 MHz); uncached DRAM load ≈ 100 cycles; cached line fill ≈ 150 cycles / 32 B; packed 4:2:2 at 2 px per word):
+  - **(A') meter, 128×64 window, Y of every 2nd px:** 4 096 uncached loads + ~8 cycles of math each ≈ 0.45 M cycles ≈ **1.1 ms per update** → at 10 Hz **≈ 1 % CPU**. Fine.
+  - **(B) peaking on 640×424, 2×2 subsampled (67 840 samples):**
+    - uncached ≈ 100 k loads ≈ 10 M cycles ≈ **25 ms per frame**: more than a 50p frame (20 ms), ~63 % of a core at 25p
+    - via the cached alias + invalidate: 17 k lines ≈ 2.5 M + 0.7 M math ≈ **8 ms per frame** (20 % at 25p, 40 % at 50p), plus writing and clearing a 1.08 MB 32 bpp mask (≈ 2–3 ms by CPU, or the 2D engine via an indirect path)
+    - every 3rd frame: ~7–15 %
+
+    CPU-wise it's possible at reduced rate; the plumbing blocks it.
+
+### Q6: state and memory
+- **No provably free RAM.** The earlier struct-gap dig (`0x102b97f4`) was parked because gaps aren't evidence. Caves are read-only (MMU).
+- **Ways around it:**
+  - (A') can be **stateless**: recompute the window, draw the bar, keep nothing. No peak-hold then; a peak marker would need 4–8 B of proven RAM.
+  - State could also live in our own pixels (read back the bar we drew), but that's fragile.
+  - A runtime buffer from the class 0x12 allocator `FUN_901b3b7a` is `bl`-callable, but its pointer needs a RAM word: the same problem again.
+  - (B) needs a full-screen mask, i.e. a buffer + a RAM pointer + an owned layer.
+
+### Q7: risks
+- **Stall:** commit/unlock **wait** for the display driver. A hook that stalls in the UI or `AF_AREA` task freezes the OSD; inside a driver/ISR path it could freeze the LCD/HDMI image. Watchdog: not dug (unknown).
+- **Encoder (64 Mbps, co64):** encoding and the write path are hardware + DMA, but the cache writer task shares the CPU and bus. (A') at ~1 % is negligible; (B) at 20–40 % plus ~25–50 MB/s extra DRAM reads at 25p/50p is a real risk for dropped frames or buffer overruns while recording.
+- **HDMI:** a bar drawn into device 1 layer 3 won't show on HDMI unless also drawn into device 2 (AF_AREA does both).
+- **Overlay ownership:** layer 3 is the AF frame's layer and gets redrawn/cleared by `AF_AREA`. Drawing into it from another task races its lock (the semaphores are ARM calls: `blx` needed). The 2D engine and the shape renderer are indirect calls.
+- **Cache:** if our overlay lands in the cached 32 MiB, it needs a clean. `mcr p15 DCCMVAC` is allowed by mkspec today (only `blx`, `bx` ≠ `lr`, literal loads and pc writes are banned), but **it's untested in a cave**.
+
+### What a build of (A') would need (if the next digs succeed)
+- **Sites:**
+  1. a ≥ 5 Hz hook in a task that may block briefly. Candidates: force the LV overlay redraw of one item, or the `AF_AREA` loop. Not yet found.
+  2. read the current LCD image layer: `bl FUN_9010ff98(1, 0)` → descriptor → address/pitch (**which field is which: open**)
+  3. draw: either a bar with `FUN_901a8052` inside a `FUN_90110424`/`FUN_901104e2` lock of a bitmap layer, or text through a free overlay text widget (none known; the time field's 6 chars are taken)
+- **Cave:** ~300–500 B of Thumb (fits in the free `0x90275400..0x90277000`, ~7 KiB).
+- **RAM:** 0 B (stateless); 4–8 B for peak-hold (not available yet).
+- **mkspec:** no change if every callee is Thumb (`FUN_9010ff98`, `FUN_90110424`, `FUN_901104e2`, `FUN_901a8052` are; witnesses exist). **A change is needed** (owner's decision) if it has to take the AF_AREA/OSD semaphore (ARM `0x9015e4b0`/`0x9015e4b8`), call the renderer vtable (indirect), or clean the cache through `+0x10`.
+
+### Only the camera can tell
+- whether stock **magnify works while recording** in movie LV (owner check, no firmware)
+- the live LV path: whether `FUN_9010ff98(1, 0)`'s descriptor holds the live 640×424 frame, how often it changes, and its real format and pitch (needs a logging build, or more static digging into the display driver behind `FUN_9010cbe8`)
+- CPU clock and load headroom while recording 50p at 64 Mbps
+- whether a layer-3 draw from another task flickers against `AF_AREA`, and whether HDMI shows it
+
+**Owner's decision (2026-12-01): parked.** No further digs for now. If it's resumed, start with (A'): the layer-0 descriptor fields behind `FUN_9010ff98(1, 0)` and a ≥ 5 Hz hook.
+
+## 2026-12-01: every build flashed, build READMEs and README updated
+
+- **Owner's report (2026-12-01):** every build in `fw/out/` has been flashed onto the camera at some point.
+- **Camera results, unchanged:**
+  - **Proven:** `hq64mbps`, `long-titles` (tests 1–3), `xl-titles` (`520m05s`), `xl-titles-hour` (`8h40m`), `xl-titles-hourauto` (works, ~1 s lag at start/stop)
+  - **No results of their own:** `hq64-titles`, `co64b-titles-normal` (its v2b fix is proven through `long-titles`)
+  - **Known bad:** `co64-titles` and `co64-titles-normal` have the co64 write bug, camera-confirmed on `DVC_3944.MOV`. Being flashed doesn't change that: clips over 4 GiB recorded on them get a broken `co64` table.
+  - **Obsolete:** `hq64-cap8`; its 8:00 stop wasn't checked.
+- **Current camera firmware:** `xl-titles-hourauto`, the newest build (confirmed by the owner, 2026-12-01).
+- **Build READMEs (`fw/out/*/README.md`, 9 of 10):**
+  - status lines now say flashed, with what was or wasn't shown on the camera
+  - the bugged and obsolete builds say "don't flash again" / "don't use"
+  - stale "on the camera now" / "very likely" wording is removed
+  - the `h`-glyph and recording-detection open points are marked resolved
+  - `hq64mbps` was already accurate
+- **`README.md`:**
+  - the builds table matches the above
+  - the bugged builds are labelled co64 **v2a** (was "v1", which was never built as a package)
+  - the AI disclosure is reworded at the owner's request: "AI has been used to generate code and documentation", without the list of areas
+- **Git:** pulled the owner's upstream commit `ef86d0d` ("Tested on Arch Linux (btw)") first; fast-forward, no conflicts. Nothing committed.
+- **Sync pass, same day:**
+  - `notes/handover.md`: current state, builds table, the spec table (+ `hour`, `hourauto`), sources (+ `hourfield.S`, `hourauto.S`), next steps (elapsed counter done, focus peaking parked, `xl-titles` test-plan items still unreported) and the findings index
+  - `README.md`: a note that the specs' and `.S` headers' "NOT camera-tested" texts are build-time snapshots
+  - **Left unchanged on purpose:** the `.S` headers and spec notes. Every pinned spec records its source's sha256, so editing them would break that link. The older dated sections of this log stay as written (history).
