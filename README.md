@@ -59,14 +59,27 @@ The "NOT camera-tested" notes inside the specs and the `.S` source headers were 
 
 ---
 
+## USB debug / RAM peek (experimental)
+
+Separate from the movie work, there's a **read-only RAM-peek** debug capability:
+
+- **`tools/cave/d7200_0104_usbpeek.S`** — a standalone patch adding one vendor PTP operation, opcode `0x90D0`. The host sends an `(address, length)` pair; the camera copies `[address, address+length)` from real RAM (`0x10000000..0x27FFFFFF`, the whole 384 MiB main DRAM) back over the PTP data phase. It **never writes** camera memory, hooks only the executor's unknown-opcode fall-through (so stock operations are untouched), and refuses out-of-range or zero-length reads.
+- **`tools/usbpeek.py`** — the host tool (stdlib-only for Wi-Fi; USB needs `pyusb`). `libgphoto2` can't speak `0x90D0`, so it talks raw PTP over USB bulk endpoints **or** PTP-IP over Wi-Fi. It offers `info`, `peek ADDR LEN`, `log`, and a persistent-session `repl` that issues many peeks over one long-lived session. Built against the D7200, proven over Wi-Fi.
+- The build is **`fw/out/d7200-0104-usbpeek/`** (see its README), from the pinned spec `tools/patches/D7200_0104_usbpeek.json` (`selftest` gate 5 rebuilds it to the expected SHA256). It's a debug/experimental build — read the exposure warning below before flashing it.
+
+> **Exposure warning.** A camera flashed with this build exposes its RAM to *any* PTP peer on the active session. With built-in Wi-Fi enabled and paired, that includes Wi-Fi clients, not just a USB tether. A read that faults freezes the PTP task until a battery pull (it's a hang, not damage — nothing is written). It's a debug tool; don't leave it on a camera you then expose to a network.
+
+---
+
 ## Repository layout
 
 | Path | What |
 |---|---|
 | `tools/nkfw.py` | Package tool: decode, CRC, patch, rebuild, self-test |
 | `tools/cave/mkspec.py` | Assembles a patch source (`.S`), checks it against the firmware and writes a patch spec |
-| `tools/cave/*.S` | Patch sources: `co64` (co64 + clip limits + FAT32 guard), `titles`, `hourfield`, `hourauto`; `archive/` holds older versions |
+| `tools/cave/*.S` | Patch sources: `co64` (co64 + clip limits + FAT32 guard), `titles`, `hourfield`, `hourauto`, `usbpeek` (debug RAM peek); `archive/` holds older versions |
 | `tools/patches/*.json` | Patch specs: every changed byte with its original bytes, pinned to the output SHA256 |
+| `tools/usbpeek.py` | Host tool for the `usbpeek` debug build: read-only RAM peek over USB or Wi-Fi (see above) |
 | `tests/` | Emulator tests (unicorn) that run the real patched code from a built package |
 | `ghidra/scripts/nkghidra.py`, `ghidra/*.json` | Ghidra (pyghidra) driver and the query/map files used for the analysis |
 | `scratch/` | One-off analysis scripts (see `scratch/README.md`) |

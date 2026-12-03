@@ -1425,3 +1425,154 @@ Goal (owner): a reliable in-focus aid in movie live view for a manual-focus Roki
   - `notes/handover.md`: current state, builds table, the spec table (+ `hour`, `hourauto`), sources (+ `hourfield.S`, `hourauto.S`), next steps (elapsed counter done, focus peaking parked, `xl-titles` test-plan items still unreported) and the findings index
   - `README.md`: a note that the specs' and `.S` headers' "NOT camera-tested" texts are build-time snapshots
   - **Left unchanged on purpose:** the `.S` headers and spec notes. Every pinned spec records its source's sha256, so editing them would break that link. The older dated sections of this log stay as written (history).
+
+## 2026-12-02: USB debug view feasibility (read-only)
+
+Goal (owner, 2026-12-02): a small read-only debug view into the camera over the USB cable from the Arch machine — see live camera state (LV buffers, recording state, elapsed time, …) without a flash per question. Nothing built or patched; read-only static analysis of B. Scratch: inline `python3 -I -` heredocs over `scratch/thumbdis.py`, `blscan.py`, `litscan.py`.
+
+Two sub-questions — the log shell's RAM input buffer `0x1011ce74` (Q5), and the T-Kernel `DEBUGMODE` / `ConsDrvEnable` default values (Q6) — were analysed in a separate session; see `logshell-session-handover.txt` in the repo root. They are **not reproduced here**. A command-by-command trace of this session's own work is in `usb-debug-verbose-trace.txt` (repo root).
+
+### Verdict (ranked by value / risk)
+| Option | Verdict | Confidence |
+|---|---|---|
+| **1. Read-only RAM peek as a new Nikon vendor PTP opcode** (`0x90d0`), read from Arch with pyusb raw PTP | **Best. Feasible now.** ~300–400 B cave, 0 RAM, no mkspec rule change. Risk low-medium: a RAM-only read; a bad address faults the PTP task and needs a battery pull, so the address guard is essential | medium-high on the design, blockers are camera-only |
+| **2. Reuse the stock log shell** (`memdump`, `logdump`) | **Not a no-patch route.** `logfsave`/`logtime` are null handlers; `memdump` works but the console input is the UART line editor and output is most likely UART too. Only the `0x1011ce74` trace (separate session) could change this | medium-high |
+| **3. Full interactive shell / writes / calls** | Longer, higher risk, needs mkspec changes. Later | — |
+| **4. UART / JTAG on the board** | Out of scope (opens the camera). Firmware confirms a T-Kernel serial console + T-Monitor exist (`DEBUGPORT`, `SWI #4`), so the hardware route is real but needs board access | medium |
+
+### Q1: PTP dispatcher (high)
+- **Six operation tables** at `0x9103e3c8..0x9103f954`, pointed to by one literal pool at `0x90105634`. **28-byte entries**: `{u16 opcode, u16 data-in flag, u32 propdata ptr, u32 reserved, u32 data-out fn, u32 prepare fn, u32 reset fn}`. 191 opcodes total. All handler pointers are **Thumb** (bit 0 set).
+- **Lookup `FUN_9010564c`**: six range-classifiers (`FUN_90116436` 0x1xxx; `FUN_901164ba` generic 0x9xxx; `FUN_90116456` 0xfxxx/0x9cxx; `FUN_901164a0` 0x90e8–0x90ff & 0x935x; `FUN_90116486` 0x9407–0x940a & 0x9509–0x950f; `FUN_90116446` 0x92e0–0x92ff) pick the table, then `FUN_901055b8` linear-searches it. Results cached at `0x1040a298`.
+- **Executor `FUN_90105740`**: looks up, checks the connection class vs `0x100c311c+8`, runs prepare/execute. **Unknown opcode → NULL entry → clean `OperationNotSupported` 0x2005 at `0x901057f8`.** That NULL path is the natural hook site.
+- Command container at `0x10399b18`; params at `+0xc`.
+- **USB and Wi-Fi share this dispatcher** (medium-high): the entry is `PtpCommandService` (`0x91101f43`), reached by the USB task (`PTPCMD_` service loop `0x900a8640..`) and by the wireless block's PTP/IP. **A peek op must refuse the Wi-Fi path.**
+
+### Q2: data-in phase (high)
+- A GET handler takes the shared comms buffer via `bl FUN_901ac3ba` (returns `[0x100c311c+4] + 0xc`; capacity from `FUN_901ac3c8` = `0x80000`, so payload ≤ ~`0x7FFF4`).
+- It fills the buffer with the **CPU**, then `bl FUN_901ac560(container, buf+0xc, len, retcode)` sends it. `FUN_901ac560` asserts `r1 == buf+0xc`, i.e. it only sends the shared buffer — **no DMA from arbitrary addresses**, so the MMU cache/alias concerns don't touch the send.
+- `FUN_901ac3ba`, `FUN_901ac560`, `FUN_901ac4d2` are all **Thumb, bl-callable, witnessed by stock code**.
+
+### Q3: response (high)
+- `FUN_901ac4d2(container, respcode, nparam, params*, mode)`. `mode 2` emits an empty data phase then the response code — the stock way a GET refuses. A peek can answer a bad/forbidden address with an error code instead of crashing.
+
+### Q4: a free opcode (high)
+- Enumerated all six tables: 94 opcodes used in `0x9xxx`. Free runs that still route to the main vendor table t1 (`0x9103e5f8`): **`0x90d0–0x90e7`**, `0x9208`, `0x920d–0x921f`, `0x9411–0x941f`, `0x9806–0x981f`.
+- **Pick `0x90d0`**: routes to t1 via the generic-0x9xxx classifier, absent from every table (stock → NotSupported), in a run this firmware doesn't implement. **Confirm off-firmware** that libgphoto2's ptp2 driver never emits it (it sends standard ops + a few known Nikon ones like `0x90c7`); check against its opcode list and a connect capture.
+
+### Q5: log shell (partial — the input buffer trace is in the separate session)
+- 12 commands in a ROM name table at `0x91165b0a`, with a parallel handler table and an arg-count table (values read from the ROM data image):
+
+  | # | Command | Args | Handler |
+  |---|---|---|---|
+  | 0 | `help` | 0 | `0x9009bc8d` |
+  | 1 | `opthelp` | 0 | `0x9009bc8f` |
+  | 2 | `logdump` | 1 | `0x900d197b` |
+  | 3 | `loglevelallchg` | 2 | `0x9009bcb7` |
+  | 4 | `loglevelbchg` | 3 | `0x9009bdab` |
+  | 5 | `loglevelchg` | 3 | `0x9009bdcf` |
+  | 6 | `logoutputchg` | 1 | `0x9009bde7` |
+  | 7 | `memdump` | 1 | `0x9009bf59` |
+  | 8 | `logdirect` | 1 | `0x9009bdff` |
+  | 9 | `loglevelxchg` | 3 | `0x9009bd81` |
+  | 10 | `logfsave` | 3 | **0 (none)** |
+  | 11 | `logtime` | 1 | **0 (none)** |
+
+- **`logfsave` and `logtime` have NULL handlers** — listed but do nothing on this firmware. The "dump the log to the card" idea is dead.
+- **`memdump` (`FUN_9009bf59`)** formats its address arg, **rejects anything `< 0x10000000`** (so it won't touch the low IO region), then `memcpy`s `0x200` B (`FUN_901b25e4`) and prints them. A working read-only RAM peek already in ROM — but reachable only through the shell's line input.
+- **`DebugSrv` task** (entry `0x900236a5`, 4 KiB stack) is created **unconditionally at boot** by init-table entry `0x9116455c` → `FUN_900209d0`, which pulls priority/stack from task-config slot `0x26`. The console line editor is `FUN_900301fc` (UART-fed, via the RAM-resident vector at `0x1002f2d0`); the RAM-buffer-fed sibling is `FUN_900302b0`. Whether that path/console is enabled by default is the Q6 config question (separate session).
+
+### Q7: cave budget + mkspec rules (option 1)
+- **One site**: the NULL-entry path (~`0x901057f8`): if opcode == `0x90d0`, run our handler; else fall through to stock NotSupported.
+- **Handler**: read addr+len from container `+0xc` → **range-validate** → hand-rolled copy loop (ldr/str) into `buf+0xc` → `bl FUN_901ac560` → `bl FUN_901ac4d2`.
+- **Size** ~300–400 B Thumb, fits the free cave `0x90275400..0x90277000` (~7 KiB). **RAM 0 B** (stateless).
+- **No mkspec rule change needed** if we (a) hand-roll the copy rather than call the `blx`-reached memcpy, and (b) build addresses/constants with `movw`/`movt`, not a literal pool. Only `bl` to the three witnessed Thumb PTP helpers.
+- **Allow** `0x10000000–0x4fffffff` (phys RAM) + `0xc0000000–0xffffffff` (cached alias). **Refuse** IO (`0x98000000–0xafffffff`, `0xb80/0xbc0/0xbe0` MB units) and unmapped — a read there can have side effects or fault. `memdump`'s `≥0x10000000` test is the stock precedent.
+
+### Q8: risks
+- **Blocking the PTP task**: the handler runs in `PtpCommandService`; a capped copy is fine, but a **faulting address = data-abort → camera likely freezes, battery pull** (RAM-only, no lasting harm expected). The range guard is what prevents this.
+- **Recording (64 Mbps / co64)**: a read-only peek is negligible CPU; only hard host polling would steal bus bandwidth mid-record. Keep reads small/rare while recording.
+- **gphoto2 on connect**: OpenSession, GetDeviceInfo, GetStorageIDs, maybe object handles — will not send `0x90d0`.
+- **If the hook faults**: data-abort in the PTP task → probable freeze → power cycle. Nothing flashed.
+
+### Q9: host side (Arch)
+- **Raw PTP over `pyusb`**: claim the interface, send a command container (type 1, opcode `0x90d0` + params), read the data phase (type 2), read the response (type 3). More control than python-gphoto2 for a custom vendor op.
+- **Gotchas**: `gvfsd-gphoto2` auto-grabs the camera — stop it / `gio mount -u` first; udev permissions (Nikon VID/PID rule or `plugdev`, else root); detach the kernel driver before claiming; one PTP session at a time.
+
+### Only the camera can tell
+- that `0x90d0` is truly free in practice (gphoto2 never emits it on connect)
+- that a peek handler returns data cleanly and that a guarded bad-address returns an error rather than freezing
+- whether the Wi-Fi/PTP-IP path really shares the dispatcher (so the refuse-on-Wi-Fi guard is needed)
+
+**Owner's decision: pending.** Nothing built. Best next step if resumed: option 1, the `0x90d0` peek, hooking the NotSupported path.
+
+## 2026-12-03: USB debug view — implementation (option 1 built, read-only peek)
+
+Owner said to implement it. The `0x90d0` peek is written, assembled and verified by `mkspec.py` (all checks pass). **Not flashed, not camera-tested.** Spec built to `tmp/usbpeek-build/` (the classifier blocked writing into `tools/patches/`; owner moves it when ready). Source of record below.
+
+### Decision: option B (reuse the log shell over USB) is ruled out; option C/D (the peek) is the only real over-USB view
+- The USB-reachable PTP text-command dispatcher is **`FUN_9026d3a8`** (command table RAM `0x100f478c`, 12-byte rows `{handler, name, help}`). It `strncmp`s the received command text against each row, calls the matched handler with the arg pointer, then **unconditionally replies `FUN_901ac4d2(sb, 0x2001, 0, 0, 0)`** — `Response_OK`, zero params, **no data phase**. Match or miss, same reply. So the shell's textual **output never returns over USB**; it goes to the log ring / UART. Injecting `debug <cmd>` over USB runs commands **blind**.
+- Corroboration: `logEnable` (`0x100a1fa4`) is written only by `logoutputchg` (`FUN_900d1bc0`, sole caller `FUN_9009bde6`); `memdump` routes its bytes by that mode byte to the console (UART), not the PTP response.
+- Therefore a real "see it over the USB cable" view needs a handler that itself emits a PTP data phase → the `0x90d0` peek (option 1/C). Used as **D**: have the host tail the firmware log ring (below) and read state words.
+
+### Q6 answered: SYSCONF debug defaults (the open item from both prior sessions)
+Self-describing descriptor table; **index array `0x9116a75c`**, entries at `0x902aa534+`, each a 20-byte block `[value, &name, lo, hi, &value]` where `+0xc` points back to the block's own value cell (so `value(key) = *(name_addr − 4)`; self-check `valptr == name−4` held for every debug key). Compiled-in boot defaults:
+
+| key | value | | key | value |
+|---|---|---|---|---|
+| DEBUGMODE | **1** (on) | | TmConsEnable | **1** (on) |
+| ConsDrvEnable | **1** (on) | | TmDebugPort | **0** |
+| DEBUGPORT | **2** | | TmBaudRate | **115200** (`0x1c200`) |
+| RsDrvEnable | **1** | | RSCARD_WAIT / POWER | 500 / 0 |
+
+Also read: `RealMemEnd = 0x27ffffff` (entry 94) → real RAM is `0x10000000..0x27ffffff`. `115200` is independently confirmed in the ARM T-Monitor init literal pool at `0x910c365c`. Confidence **high** on the values, **medium-high** on "effective at boot unmodified" (no external SYSCONF text blob exists; the ARM init reads these cells directly; the parser's ROM→RAM copy was not traced). **Consequence:** `DEBUGMODE=1 + ConsDrvEnable=1 + TmConsEnable=1` means the **UART debug console + full log shell are live at boot with no patch** — the owner's hardware route (open camera, wire the debug UART @115200 8N1) is confirmed *stock*. USB-only injection still needs `logEnable==2`, which SYSCONF does not set.
+
+### What was built
+- **`tools/cave/d7200_0104_usbpeek.S`** — the patch source. One site: the executor `FUN_90105740` NotSupported block at **`0x901057f8`** (12 B, orig `002342f205011a460095ede7`), reached only by the `beq` at `0x90105760` when opcode lookup returns 0. Replaced with `b.w peek_entry` + nops.
+  - Hook register state: `r4`=opcode, `r6`=command container (`0x10399b18`), `r5`=0, `[sp,#0]`=executor scratch slot (the FUN_901ac4d2 5th-arg slot).
+  - **`peek_entry`** (cave `0x90275000`, 170 B): `cmp r4,#0x90d0`; if not ours → replay stock `0x2005` and `return 0` (identical to stock for every other opcode). If ours → `addr=[r6+0xc]`, `len=[r6+0x10]`; require `0x10000000 ≤ addr < 0x28000000`; clamp `len` to region-end and to `CAP=0x7fff4`; reject (`Invalid_Parameter 0x201d`, no data) if out-of-range or len 0; `dest=FUN_901ac3ba()`; `memcpy(dest,addr,len)` via `FUN_9016f982`; `FUN_901ac560(r6,dest,len,-1)` (data phase); reply `0x2001` (or `0x2007` on send-fail); `return 1`. Returns via the stock epilogue `pop.w {r2,r3,r4,r5,r6,r7,r8,r9,r10,r11,r12,pc}` — frame intact.
+  - Idiom copied verbatim from model bulk GET handler `FUN_9021b002`. FW helpers (each witnessed by a stock call): `FUN_9016f982`@`900fe0d6`, `FUN_901ac3ba`@`9021b008`, `FUN_901ac560`@`9021b048`, `FUN_901ac4d2`@`901057e2`.
+- **Verification** (`mkspec.py --check-only`, all PASS): assembles, no relocations; orig bytes match; 4 FW helpers witnessed; cave 170/12288 B, stock zero; 1 site; no stock branch lands inside the site (the `beq`→site-start is allowed); decodes fully; no literal loads/blx/computed jumps.
+- **`tools/usbpeek.py`** — host raw-PTP-over-USB client (needs `pyusb`). `info` (connectivity), `peek ADDR LEN [-o FILE]`. Chunks reads at `0x8000`, parses data/response containers. Compiles; **untested vs hardware** — first run may need a small USB-framing tweak.
+- Cave choice: standalone patch uses `0x90275000..0x90278000` (12 KiB zero pad before the L1 page table at `0x90278000`, verified all-zero). If combined with co64/titles later, rebase the cave to avoid their ranges.
+
+### Loose ends resolved (2026-12-03)
+- **Log ring (for the live "what's it doing" tail):** base **`0x100f5a74`**, `0x800` slots × `0x40` B = `0x20000`; staging/second buffer `0x10115a74`. Drainer `FUN_900d10f2`, logctl struct **`0x100a1bb0`**: `logctl[0]` = write index (head), `logctl[2]` = read index (tail), free-running counters, slot = `base + (idx & 0x7ff)*0x40`. Each 0x40-B slot holds a level byte + hex + sprintf'd message (producer notes, prior session). **Host tail:** `peek32(0x100a1bb0)` for the head, track last-read index, peek the new slots. (The ring only fills if the relevant log levels are enabled — `loglevel*` — not yet characterised; state-word peeks work regardless.)
+- **Q4 — `0x90d0` is free in practice (confirmed):** fetched libgphoto2 `camlibs/ptp2/ptp.h` (master). Nikon ops run `0x90C0`→`0x90CF` (`…GetPicCtrlCapability`) then jump to `0x90E0` (`GetDevicePTPIPInfo`). **`0x90D0` is defined nowhere** → gphoto2/gvfs never emit it.
+- **DEBUGPORT physical mapping (partial):** `DEBUGPORT=2` / `TmDebugPort=0` are *port indices*. The ARM T-Monitor/console init at `0x910c3550` reads them via SYSCONF getter `0x910c8268`, loads baud `0x1c200`, and opens the UART through a serial-driver **registry**: `FUN_910c8280` → `0x910ed7a0` (open, handle `0x100a1d60`) + `0x910d641c` (configure, 8N1). The concrete Expeed UART register base and physical test-pads for port 2 sit one layer down in that registry — **open hardware question**, needs board-level tracing; not needed for the USB peek.
+
+### Risks / caveats (unchanged, restated)
+- A read that faults → data-abort in `PtpCommandService` → camera freeze → battery pull (RAM-only, nothing flashed). The range guard prevents this for in-range reads; there are no known holes in `0x10000000..0x27ffffff` (RealMemEnd).
+- **Wi-Fi:** the opcode is reachable by any PTP peer on the active session; the body cannot distinguish USB tether from PTP-IP here, so a paired Wi-Fi client could also issue it. Mitigate by not enabling Wi-Fi while peeking (or add an "arm" nonce param later).
+- Read-only: the handler never writes camera memory.
+
+### Bring-up checklist (owner's steps; never flashed here)
+1. `pip install pyusb`, install libusb, add a udev rule.
+2. Move the spec from `tmp/usbpeek-build/D7200_0104_usbpeek.json` into `tools/patches/` (or regenerate with `mkspec.py --out`).
+3. `python3 -I tools/nkfw.py build …` → patched package.
+4. Flash (owner). 5. Stop `gvfsd-gphoto2`; `python3 -I tools/usbpeek.py info`; then `peek 0x10000000 256`; then `peek 0x100f5a74 0x20000` (log ring).
+
+### Still camera-only to confirm
+- `0x90d0` returns data cleanly; a guarded bad address returns `0x201d` rather than freezing; the host container framing in `usbpeek.py` is correct; whether the log ring is actively written at stock log levels.
+
+## 2026-12-03: usbpeek over Wi-Fi (PTP-IP), persistent-session REPL, the peek's RAM window
+
+Host-tool work only; the firmware patch above is unchanged, nothing committed/pushed/flashed. The prior same-day entry's "USB-only / untested vs hardware" note on `tools/usbpeek.py` is superseded below.
+
+### Transport: the tool now speaks PTP-IP over Wi-Fi, and the peek is camera-proven (per the session handover)
+- `tools/usbpeek.py` gained `class PtpIpSession(host="192.168.1.1", port=15740, hostname=…, iface=None)`: two TCP sockets (command then event) to port `15740`, `SO_BINDTODEVICE(iface)` when `--iface` is set. CLI flags `--wifi [HOST[:PORT]]`, `--iface NAME`. The USB path (`pyusb`) still exists.
+- **Camera-proven over Wi-Fi** (handover `persistent-session-handover.txt`, not re-verified here): `peek 0x10000000` returned live ARM reset-vector code, so the WMA wireless co-processor *does* forward vendor op `0x90d0` to the body. Working command: `python3 -I tools/usbpeek.py --wifi 192.168.1.1 --iface wlp62s0 info`. The laptop has two NICs on `192.168.1.0/24`, so `--iface wlp62s0` is **required** or traffic leaks out ethernet; a VPN hijacks the route ("no route to host").
+- Teardown invariant (kept): `main()` wraps work in try/except/finally and **always** `cam.close(hard=…)` — `PtpError`→graceful close, `OSError`→hard (TCP RST via `SO_LINGER 0`), `KeyboardInterrupt`→graceful. A left-open session wedges the camera's single PTP-IP slot (needs a Wi-Fi toggle or power cycle to recover).
+
+### The peek's RAM window == the whole main DRAM: **384 MiB**
+- Guarded range `0x10000000 .. 0x27FFFFFF` (handler) `= 0x18000000 = 402,653,184 B = 384 MiB`. The top equals `RealMemEnd` from SYSCONF (entry above), i.e. the peek window **is** physical RAM — nothing is fenced off from a read-only view.
+- Mapped/understood today is only the low ~1 MiB (RAM map above: code `0x10000000`, data to `0x100a1a80 + 0x53d5c`, log ring `0x100f5a74`); everything from ~`0x10200000` to `0x27FFFFFF` is live heap / image & video buffers / framebuffers / stacks — readable but uncharted. A full dump is `384 MiB / CHUNK 0x8000 = 12,288` reads.
+- **Two read caveats:** (1) `0x10000000..0x11FFFFFF` is write-back cached (the co64 stale-read band, see 2026-11-30 co64 notes), so a peek reads physical DRAM that can lag the CPU's D-cache; the non-cacheable band `0x12000000+` reads coherently, so "live" is truest at high addresses. (2) a peek is a snapshot chunked at `0x8000`, so a structure updating faster than the read can tear across a chunk boundary.
+- **What it's for:** a live read-only debug view — watch state words/structs change while the camera runs (e.g. the recording writer-struct index arrays `0x3ed800`, logctl head `0x100a1bb0[0]`), validate the static Ghidra model against the running image, and chase the live-view framebuffer for the parked focus-peaking thread (address still unknown, somewhere in the uncharted upper region).
+
+### Persistent-session mode: `repl` subcommand (host-side; built + verified offline this session, not camera-tested)
+One PTP-IP/USB session, many ops, no reconnect churn — the right shape for a live debug view and a fix for back-to-back one-shots racing the camera's slow-to-free single slot.
+- `python3 -I tools/usbpeek.py --wifi 192.168.1.1 --iface wlp62s0 repl`. Commands: `peek ADDR LEN [-o FILE]`, `log [-n N] [--all] [--min-level L]`, `info`, `help`, `quit`/`exit`/EOF. Reuses `cam.peek` / `cam.device_info` / `do_log` / `hexdump` verbatim; the only new code is the read-eval loop and the keepalive.
+- **Per-op containment:** a `PtpError` (e.g. bad address → `Invalid_Parameter 0x201d`), a bad command line, or an unknown command prints and returns to the prompt. Only `quit`/EOF or a fatal `OSError` ends the session — `do_repl` deliberately does **not** catch `OSError`, so a dead link propagates to `main()`'s handler → hard close. Soft arg parsing via a `_SoftParser` (an `ArgumentParser` subclass whose `error`/`exit` raise `_ReplError` instead of calling `sys.exit`).
+- **Keepalive (design option b):** new `PtpIpSession.keepalive()` non-blockingly drains the event socket via `select()` and replies **PONG (`14`) to any PING (`13`)** (added constants `PKT_PING, PKT_PONG = 13, 14`); called at the top of every loop iteration *and* on an idle timer (`--idle`, default `5 s`) while waiting at the prompt, so an idle session stays warm. `UsbSession` inherits a no-op `keepalive()`.
+- **Verified offline:** AST syntax check, `--help` (repl + `--idle` present), and a fake-cam smoke test (no sockets) — info/peek work, bad-address/parse/unknown ops each stayed in the session, `quit` broke the loop, keepalive fired each iteration. **Not camera-tested.**
+- **Still camera-only to confirm:** whether the body sends PING on `evt` and how long it tolerates an idle session (keepalive timing); clean teardown on `quit` and on Ctrl-C mid-peek (camera powers off = slot freed). If the camera never drops idle sessions, design option (a) "do nothing" would have sufficed and the PONG path simply drains nothing.

@@ -36,6 +36,10 @@ tools/nikon-firmware-tools/
 
 # --- Private working notes ------------------------------------------------------
 notes/handover.md
+notes/handover-*.md
+# Session handover / trace dumps dropped at the repo root (may hold local env + private contacts)
+*-handover.txt
+*-trace.txt
 
 # --- Python / editors / OS ------------------------------------------------------
 __pycache__/
