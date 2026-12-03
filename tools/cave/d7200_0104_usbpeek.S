@@ -83,8 +83,17 @@ cave_start:
 @ peek_entry: entered by b.w from 0x901057f8. r4 = opcode, r6 = container, r5 = 0.
 @ Not 0x90D0  -> replay the stock Operation_Not_Supported reply and return 0.
 @ 0x90D0      -> read (addr,len) from the container, range-check and clamp, copy addr..addr+len into the
-@                shared PTP buffer, send it as the data phase, reply OK, and return 1 (like a real handler).
+@                shared PTP buffer, send it as the data phase, reply OK, and return 0 (NOT 1).
 @ Returns by running FUN_90105740's own epilogue pop, so the stack frame is restored correctly.
+@
+@ IMPORTANT (return value): every path here returns 0, exactly like the stock OperationNotSupported path.
+@   The command loop (0x900a896a) does `if (FUN_90105740() != 0) FUN_90105804(container)`. FUN_90105804
+@   re-looks-up the opcode (FUN_9010564c) and calls descriptor->[0x14]() -- the per-op completion. 0x90D0
+@   is unregistered, so the lookup returns NULL and the call derefs NULL+0x14: a data abort that faults the
+@   PTP task (camera wedges, won't power off, needs a battery pull). Returning 0 makes the loop SKIP that
+@   crashing cleanup, just as it does for every unknown opcode. The data phase + response are already sent
+@   below, so skipping FUN_90105804 only skips a cleanup that does not exist for us.
+@   (First camera bug fix 2026-12-03: handler used to return 1 and wedged after exactly one read.)
         .p2align 2
         .thumb_func
 peek_entry:
@@ -141,7 +150,7 @@ peek_respond:
         movs    r3, #0                          @ params = 0
         mov     r0, r6
         bl      FUN_901ac4d2
-        movs    r0, #1                          @ handled: return 1
+        movs    r0, #0                          @ return 0: skip the loop's FUN_90105804 (NULL-deref on 0x90D0)
         b       peek_return
 
 peek_badparam:
@@ -151,7 +160,7 @@ peek_badparam:
         movs    r3, #0
         mov     r0, r6
         bl      FUN_901ac4d2
-        movs    r0, #1
+        movs    r0, #0                          @ return 0: skip the loop's FUN_90105804 (NULL-deref on 0x90D0)
         b       peek_return
 
 peek_notsup:
