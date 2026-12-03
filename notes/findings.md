@@ -1677,3 +1677,33 @@ Follow-up peek session with the AF-S 18–140 mm f/3.5–5.6 zoom (DX 1.3× crop
 
 ### Status
 Tier 1 fully delivers temperature + exposure (incl. both aperture senses) + AF focus-position as read-now values; the band-freshness result is the reusable win (slow telemetry is peekable host-side today, no opcode needed). Focal length and the other table-indexed values (lens name, shutter count, battery) are **Tier 2** — read-only vendor ops calling the camera's stock getters — the clean path if/when wanted. Nothing was built or flashed.
+
+## 2026-12-03: focus peaking Q2 — `slot+0x38` is a static config base, not the live frame buffer (camera, read-only)
+
+Closed the host-observable half of the 2026-12-03 "resumed" Q2 (live layer buffer) over the Wi-Fi debug bridge (op `0x90d0`, read-only peek). **Nothing built, patched, committed or flashed.** Scratch: `tmp/q2_slots_recon.bin`, `tmp/q2_burst_{1,2,6}.bin` (burst of 6 peeks; 3 dropped to transient `connection closed by camera`, recovered by re-running — same Wi-Fi flakiness noted in the lens session).
+
+### Method
+Peeked the display slot table `0x101b6c88` (`0x200` B = both devices, all 4 layers) once for recon, then 6× in rapid succession with the camera in movie live view, left untouched (steady frame refresh, no OSD change). Diffed `+0x38` (the image-band pointer) on every active slot across the good captures. Reconnect latency ≫ one 25–50p frame, so each peek samples an effectively random frame phase — a per-frame ping-pong buffer would show ≥2 distinct values across captures.
+
+### Slot table, live-view snapshot (recon)
+| slot | kind (`+0x08`) | dims (`+0x00`) | `+0x38` |
+|---|---|---|---|
+| dev0 L0 | 3 (full copy: buffer+dims+scale → live scaled-image layer) | 640×480 | `0x137add00` |
+| dev0 L1 | 2 (bitmap, fewer fields) | 640×480 | `0x1343c900` |
+| dev0 L3 | 6 (overlay/AF bitmap) | 640×480 | `0x13762d00` |
+| dev1 L0 | 3 | 640×480 | `0x137add00` |
+| dev1 L1 | 2 | 960×540 | `0x13568900` |
+| dev1 L3 | 6 (HDMI overlay) | 1920×1080 | `0x137add00` |
+
+- The slot `+0x08` field is the **descriptor-copy kind** (2/3/6), **not** the `[slot+8]` layerobj pointer: that layerobj is reached by `FUN_9010ff98`'s own address math, not from this table. (Reconciles an ambiguity in the resumed note.)
+
+### Result — `slot+0x38` does not flip (confirmed)
+Across the 3 good burst captures, **every `+0x38` held a single steady value — zero flips.** Plus three slots of *different* resolutions (640×480 / 960×540 / 1920×1080) all share `0x137add00`, which cannot be one real per-resolution framebuffer. Verdict:
+
+> **`slot+0x38` is a static/default base pointer in the display config, NOT the live per-frame framebuffer.**
+
+So, against the resumed note's framing, `slot+0x38` and `layerobj+0x2c` are **not the same live buffer**: `slot+0x38` = config; the live per-frame YUV is the `layerobj+0x2c` field (via `FUN_9010ff98`), and that luma sits in the write-back-cached `0x10xxxxxx` band → **reads stale to the host** (consistent with Leg 1 + the MMU map). The only host-visible continuously-DMA'd plane remains the `0x13308000` s16 already ruled out as a focus signal.
+
+### Where this leaves Q2 / (A')
+- **Host-observable half of Q2: closed.** Peek cannot watch the true live YUV flip (cached band), and `slot+0x38` is not it.
+- **Remaining:** the live layer's exact **id / format / pitch** must come from the `layerobj` behind `FUN_9010ff98(dev,layer)` → `layerobj+0x2c` — a **read-only static dig, camera-free**, not more peeking. This is link-independent and dovetails with Q1 (the per-LV-frame compositor caller). (A') shape otherwise unchanged; in-camera code reads the cached luma with a cache-invalidate, never a wall.
