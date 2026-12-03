@@ -1622,3 +1622,58 @@ This log and the specs describe addresses, structures and our own analysis **in 
 
 ### Where this leaves focus peaking
 Feature **(A')** shape is unchanged and now better evidenced: our own high-pass/Sobel on the live luma, in a per-frame compositor hook, OR'd into an RGBA overlay plane. **Firmly known:** output = the RGBA overlay planes; the edge stage is hardware (no free map); the live luma is cached (fine in-camera, a wall for the host). **Open, best closed with one camera-correlation session:** (a) which compositor caller is the per-LV-frame refresh, and (b) the exact live layer id / format / pitch at `layerobj+0x2c` (or `slot+0x38`).
+
+## 2026-12-03: debug-bridge widening — Tier 1 proven (temperature + exposure pinned, host-fresh band)
+
+Executed the Tier-1 plan from the section above: find sensor values already cached in RAM, resolve their addresses camera-free from the B block, then confirm live over the Wi-Fi debug bridge (op `0x90d0`, read-only peek). **No new opcode, no build, no patch, no commit, no flash — pure address-map work plus a read-only peek session.** Scratch: `tmp/q_sensors1.json`, `q_temp2.json`, `q_getters3.json`, `q_tempprim4.json`, `q_expo5.json` → their `tmp/*_out/` report dirs; LE-pointer values read directly from `fw/dec/D7200_0104/2_b1230_104.bin` (VA = file offset + `0x90020000`).
+
+### Headline: the write-back-cached band `0x10xxxxxx` reads **host-fresh for slow telemetry words**
+The focus-peaking leg (above) found `0x10000000`–`0x11FFFFFF` reads *stale* to the host for the display luma. **That caveat does not generalise.** In this session, peeks of exposure state in the same band tracked **live** LCD changes in real time: aperture `f/2 → f/22` and ISO `500 → 6400` both moved the expected words on the next peek. So the honest rule is now:
+- **Slow scalar state the CPU writes (sensor telemetry, exposure/AF state) → host-fresh via peek.** Confirmed empirically, below.
+- **Continuously DMA'd image buffers (the display luma) → may read stale.** The Leg-1 luma result still stands; it's a different beast (DMA producer, cache not in the host's view at read time).
+- Mechanism not fully resolved (flush cadence vs. peek path); recorded as an empirical boundary, not a proven cache model. For *in-camera* code either way is a cache-invalidate, never a wall.
+
+### Temperature — fully pinned (Tier 1)
+Getter chain: `FUN_901468f6(out)` (registry-gated, see below) → `FUN_9003e590(ch, out)` which does a plain cached-struct read `*out = *(u16*)(base + ch*0x18 + 0x2a)`. Struct base (TempSrv, literal `DAT_9003e620`) = **`0x100abea8`**. So:
+
+| sensor | channel | address | format |
+|---|---|---|---|
+| **DG** (digital/main) | 0 | **`0x100abed2`** | u16: bit15 sign · bits[14:8] °C integer · bits[7:0] fraction |
+| **SZ** (sensor/imager) | 1 | **`0x100abeea`** | same |
+
+Decode: `°C = int + (frac*100 >> 8)/100`. Live peek read **DG ≈ 32.7 °C, SZ ≈ 30.6 °C** — plausible real body/sensor temps. (`FUN_9019c0b4` prints these as `Temp SZ: %4d.%02d DG: %4d.%02d`, confirming the two-channel split and the `frac*100>>8` display scaling.)
+
+### Exposure — fully pinned **and** decoded, confirmed against the live LCD (Tier 1)
+Getter `FUN_90146974` (registry-gated) reads 32-bit fields (low-16 signed) off the exposure struct returned by `FUN_9017464a` (`return DAT_9017496c`) = base **`0x10140ad4`**. Three fields validated by changing the dial and re-peeking:
+
+| field | address | unit | live-confirmed values | decode |
+|---|---|---|---|---|
+| **Tv** (shutter) | **`0x10140ae0`** (base+0x0c) | 1/24 EV | 112 = 1/25 s | `t = 2^(−field/24)` s |
+| **Av** (aperture) | **`0x10140ae8`** (base+0x14) | 1/24 EV | 48 = f/2, 216 = f/22 | `N = 2^(field/48)` |
+| **Sv** (ISO) | **`0x10140af0`** (base+0x1c) | **1/96 EV** | 704 = ISO 500, 1056 = ISO 6400 | `ISO = 3.125·2^(field/96)` |
+
+Note the deliberate quirk: Av/Tv are stored in 1/24 EV but **Sv in 1/96 EV** — verified both ways (f/2→48, f/22→216 fits 1/48 per f-stop i.e. 1/24 EV; ISO500→704, ISO6400→1056 fits 1/96 EV to the integer). The remaining fields at base `+0x04/+0x24/+0x2c/+0x34/+0x3c` are exposure-balance / meter-indicator words that move with *all* of aperture, shutter and ISO (the +/− exposure meter family); not individually decoded, not needed.
+
+### AF — captured, not yet interpreted
+Getter `FUN_9014694e` (registry-gated) reads `+0x00`/`+0x04` off `FUN_9017465c` (`return DAT_90174964 + 0xd8`) → AF struct base **`0x100a3fc0`** (`DAT_90174964` = `0x100a3ee8`). Live snapshot: `+0x00 = 0x000b8b6f`, `+0x04 = 0x89` (printed as `AF: %10d Avr: %10d`). Meaning TBD — best settled with the zoom-AF session (see below).
+
+### The registry is the next mining seam
+Each getter is gated by `FUN_901adb5c(id)`: **`0x41c` = exposure, `0x41d` = AF, `0x41e` = temperature** — a consecutive sensor-ID family. Nearby IDs are the cheapest lead for the still-cold values. **Still cold (no clean anchor yet):** shutter count; battery level/state; lens name / focal length (strings `FOCAL LENGTH`, `LensDriveInfo` exist but are reached table-base+index, zero direct pointers); orientation (`NikonMotionDetector`, `Rotation_0..2`, init `FUN_9008a84e`, untraced).
+
+### Lens session — zoom-AF (18–140 mm, variable aperture): two aperture fields separated, AF encoder, focal length is table-derived
+Follow-up peek session with the AF-S 18–140 mm f/3.5–5.6 zoom (DX 1.3× crop, Mode M, ISO 500, 1/25, Live View). Method = the same hold-everything/change-one/diff that found the exposure fields. Scratch: `tmp/lens_{18,35,140}mm_*.bin`, `tmp/stop_{f42,f63}_*.bin`. Read-only throughout; nothing built or flashed. The bridge dropped the PTP-IP connection twice mid-session (`connection closed by camera`, `no route to host`) — transient Wi-Fi, recovered by re-running the peek (each call reconnects).
+
+- **Two distinct aperture fields, teased apart by the variable-aperture zoom:**
+
+  | field | address | meaning | evidence |
+  |---|---|---|---|
+  | **working aperture** | `0x100a3f10` (low u16, lens struct at `DAT_90174964` base `0x100a3ee8`, `+0x28`) | the f-number the lens is *actually* at | follows the zoom clamp (18 mm f/3.5→88, 35 mm f/4.2→100, 140 mm f/5.6→120) **and** a manual stop-down at fixed focal (35 mm f/4.2→100, f/6.3→128) |
+  | **dialed aperture** | `0x10140ae8` (exposure struct `+0x14`) | the value commanded on the dial | held at 88 (f/3.5) when the zoom auto-clamped the lens to f/5.6 at 140 mm; equals the working value only when the dialed f-number is actually achievable |
+
+  Both are 1/24 EV, decode `N = 2^(field/48)`. Verified f-numbers: 48=f/2, 88=f/3.5, 100=f/4.2, 120=f/5.6, 128=f/6.3, 216=f/22. On a constant-aperture prime the two fields always agree; only the variable zoom separates them. For "true working f-number" peek `0x100a3f10`; for "what the user dialed" peek `0x10140ae8`.
+- **AF focus-position encoder — live.** AF struct `0x100a3fc0 +0x00` swung on every refocus (697585 → 299257 → … across focus pulls); `+0x04` moved with it (57 → 19 → …). These are the live lens/AF-position words (printed by `FUN_9019c0b4` as `AF: %10d  Avr: %10d`). Raw counts, mapping to physical distance not yet derived.
+- **Focal length is NOT a Tier-1 cached value.** No peekable word holds millimetres. The only field monotonic with zoom is `0x100a3ef0` (third byte) = **6 / 8 / 10** for 18 / 35 / 140 mm — evenly spaced *steps*, i.e. a coarse zoom-position code, not mm. This confirms the earlier static result (the `FOCAL LENGTH` string has no direct pointer): displayed focal length is **derived from lens ROM indexed by this zoom code + lens ID** → a **Tier-2 getter**, not a cache. Several other words (`+0x50/+0x54/+0x2c/+0x6c`) moved too but non-monotonically — they track **focus distance / lens extension** (changed on every refocus), not focal length; explicitly ruled out.
+- **Tentative:** `0x100a3fac` = `0x01aa0280` (640×426) held constant across the whole session — consistent with the 1.3× DX live-view crop window; not independently confirmed.
+
+### Status
+Tier 1 fully delivers temperature + exposure (incl. both aperture senses) + AF focus-position as read-now values; the band-freshness result is the reusable win (slow telemetry is peekable host-side today, no opcode needed). Focal length and the other table-indexed values (lens name, shutter count, battery) are **Tier 2** — read-only vendor ops calling the camera's stock getters — the clean path if/when wanted. Nothing was built or flashed.
