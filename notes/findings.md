@@ -1576,3 +1576,49 @@ One PTP-IP/USB session, many ops, no reconnect churn — the right shape for a l
 - **Keepalive (design option b):** new `PtpIpSession.keepalive()` non-blockingly drains the event socket via `select()` and replies **PONG (`14`) to any PING (`13`)** (added constants `PKT_PING, PKT_PONG = 13, 14`); called at the top of every loop iteration *and* on an idle timer (`--idle`, default `5 s`) while waiting at the prompt, so an idle session stays warm. `UsbSession` inherits a no-op `keepalive()`.
 - **Verified offline:** AST syntax check, `--help` (repl + `--idle` present), and a fake-cam smoke test (no sockets) — info/peek work, bad-address/parse/unknown ops each stayed in the session, `quit` broke the loop, keepalive fired each iteration. **Not camera-tested.**
 - **Still camera-only to confirm:** whether the body sends PING on `evt` and how long it tolerates an idle session (keepalive timing); clean teardown on `quit` and on Ctrl-C mid-peek (camera powers off = slot freed). If the camera never drops idle sessions, design option (a) "do nothing" would have sufficed and the PONG path simply drains nothing.
+
+---
+
+## 2026-12-03: focus peaking resumed — live-RAM hunt (camera) + static ISP/compositor confirmation
+
+Resumes the parked 2026-12-01 study using the working Wi-Fi `usbpeek` bridge (nicknamed the **"debug bridge"** — nods to adb; no files renamed). Two legs: (1) a live RAM hunt over PTP-IP while the camera ran live view; (2) static re-analysis of the ISP and display-compositor code with the camera off. Scratch: `tmp/fp_*.bin` dumps; `tmp/q-fp-mipu.json` / `q-fp-disp.json` / `q-fp-hook.json` → `tmp/fp-mipu/`, `tmp/fp-disp/`, `tmp/fp-hook/`; LE-pointer scans done inline (no Ghidra). **Nothing built, patched, committed or flashed.**
+
+### Leg 1 — live RAM hunt (camera on, PTP-IP)
+Display layer **slot table at `0x101b6c88`**: 8 slots × `0x40` B, `slot = 0x101b6c88 + dev*0x100 + layer*0x40`. Per active slot: `+0x00/+0x04` packed u16 `(w,h)`; `+0x08` kind code (5 or 6); `+0x30` → `0x101b7688` (shared config/LUT struct); `+0x38` → a pointer into the uncached image band.
+
+- **Output target = the RGBA overlay planes (confirmed).** Three `+0x38` buffers — `0x137add00`, `0x1343c900`, `0x13762d00` — are 640×480 (`0x01e00280`: w `0x280`=640, h `0x1e0`=480) and read back blank RGBA (`00 00 00 FF`). dev1 L3 dims `0x04380780` = 1920×1080 = the HDMI overlay. (2026-12-01 measured the LCD *image* layer at 640×424; the overlay plane reads 640×480 — the extra rows are likely guard/pad. Not reconciled.)
+- **The only live signal peek can see is a single non-cached `s16` plane at `0x13308000`–`0x1334c030` (~272 KiB), multi-buffered** (ping-pong; the live address hopped from `0x132c0000`). Found by fingerprinting RAM windows twice in one session and diffing — only continuously-DMA'd buffers change. Values are small, signed, locally smooth.
+- **Negative result — that `s16` plane is NOT a usable focus/edge signal.** Controlled test, exposure locked (M, 1/25, f/2, ISO 500, Auto-ISO off, manual focus), `peek 0x13308000 0x44000`:
+
+  | capture | RMS | %\|v\|>64 | max |
+  |---|---|---|---|
+  | sharp (`fp_sharp.bin`) | 65.62 | 30.3 % | 327 |
+  | full blur (`fp_blur.bin`) | 59.07 | 27.0 % | 281 |
+  | ratio blur/sharp | **0.90** | — | — |
+
+  A true edge map should crater (2–5×) on full defocus; a ~10 % nudge means a **focus-independent component (noise / an ISP transform) dominates**. The earlier "energy rises on defocus" was an exposure/gain confound, gone once locked. So this plane can't be thresholded for peaking.
+- **Constraint (confirms the 2026-12-01 MMU note):** the display luma proper lives in the write-back-cached band `0x10000000`–`0x11FFFFFF`, so a host peek reads it **stale**. For the host that's a wall; for *in-camera* code it's a cache-invalidate, not a blocker.
+
+### Leg 2 — static: the "edge" classes are ISP hardware config, not a readable focus map (hardens 2026-12-01 Q1)
+Chased the `ImageCalc` C++ RTTI by scanning for LE pointers to the typeinfo name strings (camera-free). Name strings at `0x910b91b8+` (`N9ImageCalc11CMipuEdgeLvE` …); `__si_class_type_info` structs and vtables in `0x910b8ee0`–`0x910b9db8`.
+- **Hierarchy:** `CMipuEdgeLv : CMipuEdge`, `CMipuEdgeStill : CMipuEdge`; `CMipuApertureEdge{Lv,Still} : CMipuApertureEdge`. Master pipeline objects **`CMipuMainLvBase`** / **`CMipuMainStillBase`** (typeinfo `0x910b8fd0` / `0x910b9068`, shared base `0x910b9130`), built by the **LV factory `FUN_90128a10`** / still factory `FUN_90128aa4`, each aggregating Edge + ApertureEdge + siblings at fixed sub-offsets.
+- **Proof it's config, not compute:** the `CMipuEdgeLv` vtable methods (`0x9013ec7c`…`0x9013eca8`) disassemble to **constant-returning accessors** (`movs r0,#0/1/2/3; bx lr`; one returns `obj[+0x61]+3`). Shared vtable[0] `0x9013e15a` is a destructor chain, not an execute. So these objects hand fixed parameters (mode / gain / tap flags) to the EXPEED **MIPU** hardware edge/aperture stage (= Picture-Control *Sharpening*). **There is no software edge/contrast buffer to harvest, and no software per-LV-frame luma callback in ImageCalc.** This prunes option (A) (reuse the camera's own edge computation) for good — the 2026-12-01 Q1 hunch is now confirmed at instruction level.
+
+### Leg 2 — static: where the per-frame hook + live buffer actually live (display compositor)
+Xref'd the layer-update ops (callers = frame drivers), via `tmp/q-fp-disp.json`:
+- **The per-layer pixel buffer pointer = `layerobj + 0x2c`** — confirmed in both `FUN_9011059c` and `FUN_901104e2` (`buf = *(byte**)(param_3+0x2c)`). The layer object is reached by `FUN_9010ff98(dev,layer) = [slot+8]`; its descriptor is built by `FUN_90110352`, whose shared kind code selects which fields copy (**kind 3** copies the full set incl. `+0x30` buffer, `+0x10/+0x14` dims and scale params → the live scaled-image layer; kinds 2/5 copy fewer). Open item: Leg 1 read a buffer at `slot+0x38` directly, while the ops read the descriptor field `layerobj+0x2c` — which maps to the on-screen live YUV is the correlation question.
+- **Update ops:** `FUN_90110424` (lock/build) / `FUN_9011059c` / `FUN_901104e2` (commit variants); final commit `FUN_9011049e`; all post to the display driver (`FUN_9010f01e` → `FUN_9010cbe8`) and wait.
+- **Per-frame LV hook candidates (callers of the update ops):** a GUI/compositor cluster under **`FUN_90175f32`** (→ `FUN_90175ad2`, `FUN_90175d2e`) and **`FUN_901767e6`** (→ `FUN_90175fd4`, `FUN_9017642a`), plus **`FUN_9006ac24`** (drives both `FUN_90110424` and `FUN_9011059c` — multi-layer). Which one fires per LV frame (vs on OSD change) is the next thing to pin, and is cheapest to settle by correlating these with camera peeks.
+
+### Debug-bridge scope: can it read more (sensors / system info)?
+Yes, in clean tiers (current op `0x90d0` = read-only RAM peek, guard `0x10000000..0x27FFFFFF`):
+1. **Anything already in RAM needs no new opcode — only its address.** Log ring (`0x100f5a74`), logctl head (`0x100a1bb0`), SYSCONF cells, version strings, writer-struct counters, and any sensor value the firmware caches in RAM are peekable *now*. The gap is an address map, not capability.
+2. **Structured getters (safe widening):** add read-only vendor ops that *call the camera's own getter functions* (shutter count, body/sensor temperature, battery, lens data) and return the result in a data phase — same shape as `0x90d0` but invoking stock Thumb accessors instead of `memcpy`. Low risk (uses the camera's own code), ~tens of bytes each; the 12 KiB cave has room.
+3. **Live hardware registers (MMIO):** reading peripheral/sensor registers directly means relaxing the guard past `RealMemEnd` into IO space (`0x98000000+` strongly-ordered per the L1 map). Higher risk — some MMIO reads have side effects or fault; do it op-by-op with a fixed allow-list, never a wide range.
+4. **Writing (poke) stays out of scope** — that's where bricking risk lives. Keep the bridge strictly read-only unless deliberately re-scoped.
+
+### Publishing posture (owner decides)
+This log and the specs describe addresses, structures and our own analysis **in our own words**; Nikon's binary and large verbatim decompiler dumps are deliberately kept out (the repo ships rebuildable specs + SHA pins, never Nikon's `.bin`). That is the lower-risk form for a public interoperability/repair repo. Writing this file publishes nothing — the public-facing decision stays with the owner. (Legal specifics are in the chat answer, and are general info, not legal advice.)
+
+### Where this leaves focus peaking
+Feature **(A')** shape is unchanged and now better evidenced: our own high-pass/Sobel on the live luma, in a per-frame compositor hook, OR'd into an RGBA overlay plane. **Firmly known:** output = the RGBA overlay planes; the edge stage is hardware (no free map); the live luma is cached (fine in-camera, a wall for the host). **Open, best closed with one camera-correlation session:** (a) which compositor caller is the per-LV-frame refresh, and (b) the exact live layer id / format / pitch at `layerobj+0x2c` (or `slot+0x38`).
