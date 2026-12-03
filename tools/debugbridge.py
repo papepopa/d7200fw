@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Read camera RAM via the usbpeek patch (vendor PTP operation 0x90D0), over USB or Wi-Fi.
+"""Read camera RAM via the debugbridge patch (vendor PTP operation 0x90D0), over USB or Wi-Fi.
 
-Host side of tools/cave/d7200_0104_usbpeek.S. Speaks raw PTP (libgphoto2 does not
+Host side of tools/cave/d7200_0104_debugbridge.S. Speaks raw PTP (libgphoto2 does not
 know op 0x90D0) over either transport:
   * USB   - bulk endpoints via pyusb (needs the right cable; stop gvfsd-gphoto2 first).
   * Wi-Fi - PTP-IP over TCP to the camera's Wi-Fi AP (default 192.168.1.1:15740).
@@ -10,7 +10,7 @@ camera returns [address, address+length) in the data phase. Read-only: it never
 writes camera memory, and only ever issues GetDeviceInfo, OpenSession, CloseSession
 and the 0x90D0 read.
 
-Requires a camera flashed with the usbpeek patch. On a stock camera 0x90D0 returns
+Requires a camera flashed with the debugbridge patch. On a stock camera 0x90D0 returns
 Operation_Not_Supported (0x2005) and this tool reports that.
 
 Wi-Fi notes / caveats:
@@ -22,13 +22,13 @@ Wi-Fi notes / caveats:
 
 Usage:
     # USB (stop gvfs first):
-    python3 -I tools/usbpeek.py info
-    python3 -I tools/usbpeek.py peek 0x10000000 256
+    python3 -I tools/debugbridge.py info
+    python3 -I tools/debugbridge.py peek 0x10000000 256
     # Wi-Fi:
-    python3 -I tools/usbpeek.py --wifi info
-    python3 -I tools/usbpeek.py --wifi 192.168.1.1 peek 0x100f5a74 0x20000 -o ring.bin
+    python3 -I tools/debugbridge.py --wifi info
+    python3 -I tools/debugbridge.py --wifi 192.168.1.1 peek 0x100f5a74 0x20000 -o ring.bin
     # Persistent session (many ops over ONE session, no reconnect churn):
-    python3 -I tools/usbpeek.py --wifi 192.168.1.1 --iface wlp62s0 repl
+    python3 -I tools/debugbridge.py --wifi 192.168.1.1 --iface wlp62s0 repl
 
 USB needs pyusb + libusb and raw-device access (udev rule or root). Wi-Fi needs only
 a TCP route to the camera (stdlib sockets).

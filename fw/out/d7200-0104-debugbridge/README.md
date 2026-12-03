@@ -1,4 +1,4 @@
-# D7200 1.04: `usbpeek` — read-only RAM peek as vendor PTP op `0x90D0` (experimental debug build)
+# D7200 1.04: `debugbridge` — read-only RAM peek as vendor PTP op `0x90D0` (experimental debug build)
 
 **Status: v2, built + fixed 2026-12-03. Flashed by the owner and proven on the camera over Wi-Fi** (PTP-IP): **many** peeks in one session run back-to-back with no stall and no wedge, out-of-range reads return `Invalid_Parameter` and the session keeps going, and `peek 0x10000000` returns live ARM reset-vector code. This replaces the broken **v1** (see "Bug history" below), which delivered exactly one read and then wedged the camera. (The `diff-report.md` and the `.S` header still read "NOT FLASHED, NOT CAMERA-TESTED" — build-time text, kept as written; this README is the current status.)
 
@@ -13,7 +13,7 @@ Adds vendor operation **opcode `0x90D0`**. The host sends it with two `uint32` p
 - **Clamped:** `length` is clamped to the region end and to the `0x7FFF4`-byte shared PTP buffer.
 - **Surgical hook:** it intercepts only the executor's `Operation_Not_Supported` fall-through (`FUN_90105740` @ `0x901057f8`, reached when an opcode is unknown). Every stock opcode is unaffected, and every *other* unknown opcode still gets the stock `0x2005`. `libgphoto2` never emits `0x90D0`.
 
-The host side is **`tools/usbpeek.py`** (works over USB bulk endpoints or Wi-Fi / PTP-IP). See the repo README's "USB debug / RAM peek" section.
+The host side is **`tools/debugbridge.py`** (works over USB bulk endpoints or Wi-Fi / PTP-IP). See the repo README's "Debug bridge" section.
 
 ## Bug history: v1 wedged after one read; v2 fixes it
 
@@ -40,11 +40,11 @@ The host side is **`tools/usbpeek.py`** (works over USB bulk endpoints or Wi-Fi 
 | `D7200_0104.bin` | Firmware package, official name. SHA256 `2e7ad5859b18ce648c9aca2f167299d23e8fc05ec5aec87be5ab890a1c9702b4` (not in git; rebuild it) |
 | `diff-report.md` | Every changed byte, written by `nkfw.py build` (not in git) |
 | Base | `D7200_0104.bin` SHA256 `68cc80ff6308ab1b8cd05d3d13efee5637a0abb384996e60d5e17ffe894e8cec` |
-| Spec | `tools/patches/D7200_0104_usbpeek.json`. Pinned: `expected_sha256` `2e7ad585…02b4`. |
-| Source | `tools/cave/d7200_0104_usbpeek.S` (sha256 `c8fbec0a3623b97d0c71c7d74b606095e39a17d1e0bca3bdb577c1e866ca6beb`) |
-| Host tool | `tools/usbpeek.py` |
+| Spec | `tools/patches/D7200_0104_debugbridge.json`. Pinned: `expected_sha256` `2e7ad585…02b4`. |
+| Source | `tools/cave/d7200_0104_debugbridge.S` (sha256 `418c807008d985eee990f432f585b6bca7d7e85f4d1cb0e3fb6031e0fa8ff94f`) |
+| Host tool | `tools/debugbridge.py` |
 
-Rebuild it with `nkfw.py build fw/orig/D7200_0104.bin tools/patches/D7200_0104_usbpeek.json <outdir>`; the pinned `expected_sha256` proves a byte-identical result. The spec regenerates from the `.S` via `mkspec.py` (standalone, `--base-spec ''`).
+Rebuild it with `nkfw.py build fw/orig/D7200_0104.bin tools/patches/D7200_0104_debugbridge.json <outdir>`; the pinned `expected_sha256` proves a byte-identical result. The spec regenerates from the `.S` via `mkspec.py` (standalone, `--base-spec ''`).
 
 ## What changed
 
@@ -77,9 +77,9 @@ From `nkfw.py build` / `selftest`:
 Flash this build, enable the camera's Wi-Fi (or connect USB), then:
 
 ```sh
-python3 -I tools/usbpeek.py --wifi 192.168.1.1 --iface <nic> info
-python3 -I tools/usbpeek.py --wifi 192.168.1.1 --iface <nic> peek 0x10000000 256
-python3 -I tools/usbpeek.py --wifi 192.168.1.1 --iface <nic> repl   # persistent session, many ops
+python3 -I tools/debugbridge.py --wifi 192.168.1.1 --iface <nic> info
+python3 -I tools/debugbridge.py --wifi 192.168.1.1 --iface <nic> peek 0x10000000 256
+python3 -I tools/debugbridge.py --wifi 192.168.1.1 --iface <nic> repl   # persistent session, many ops
 ```
 
 ## How to revert

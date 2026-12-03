@@ -54,18 +54,19 @@ The "NOT camera-tested" notes inside the specs and the `.S` source headers were 
 | `d7200-0104-hq64-titles` | `D7200_0104_hq64_titles.json` | HQ64 + titles | Flashed, superseded |
 | `d7200-0104-co64-titles`, `-co64-titles-normal` | `D7200_0104_hq64_co64*.json` | co64 **v2a** | Flashed; **don't flash again.** It has the co64 write bug (corrupts clips > 4 GiB; camera-confirmed). |
 | `d7200-0104-hq64-cap8` | `D7200_0104_hq64_cap8.json` | 8-minute cap experiment | Flashed; **don't use** (obsolete, wrong premise; the 8:00 stop wasn't checked) |
+| `d7200-0104-debugbridge` | `D7200_0104_debugbridge.json` | **Standalone debug build** (no movie patches): the **debug bridge** — read-only RAM peek as vendor PTP op `0x90D0`, over USB or Wi-Fi/PTP-IP | **On the camera, works (v2).** Many peeks per session with no wedge; guarded out-of-range reads return `Invalid_Parameter`. Experimental — see [Debug bridge](#debug-bridge-read-only-ram-peek-experimental) and its exposure warning. |
 
 `D5300_0103.json` and `D3300_0102.json` are not D7200 builds. They reproduce the Nikon-Patch web tool's output byte for byte and serve as the pipeline's reference check (selftest gate 5).
 
 ---
 
-## USB debug / RAM peek (experimental)
+## Debug bridge: read-only RAM peek (experimental)
 
 Separate from the movie work, there's a **read-only RAM-peek** debug capability:
 
-- **`tools/cave/d7200_0104_usbpeek.S`** — a standalone patch adding one vendor PTP operation, opcode `0x90D0`. The host sends an `(address, length)` pair; the camera copies `[address, address+length)` from real RAM (`0x10000000..0x27FFFFFF`, the whole 384 MiB main DRAM) back over the PTP data phase. It **never writes** camera memory, hooks only the executor's unknown-opcode fall-through (so stock operations are untouched), and refuses out-of-range or zero-length reads.
-- **`tools/usbpeek.py`** — the host tool (stdlib-only for Wi-Fi; USB needs `pyusb`). `libgphoto2` can't speak `0x90D0`, so it talks raw PTP over USB bulk endpoints **or** PTP-IP over Wi-Fi. It offers `info`, `peek ADDR LEN`, `log`, and a persistent-session `repl` that issues many peeks over one long-lived session. Built against the D7200, proven over Wi-Fi.
-- The build is **`fw/out/d7200-0104-usbpeek/`** (see its README), from the pinned spec `tools/patches/D7200_0104_usbpeek.json` (`selftest` gate 5 rebuilds it to the expected SHA256). It's a debug/experimental build — read the exposure warning below before flashing it.
+- **`tools/cave/d7200_0104_debugbridge.S`** — a standalone patch adding one vendor PTP operation, opcode `0x90D0`. The host sends an `(address, length)` pair; the camera copies `[address, address+length)` from real RAM (`0x10000000..0x27FFFFFF`, the whole 384 MiB main DRAM) back over the PTP data phase. It **never writes** camera memory, hooks only the executor's unknown-opcode fall-through (so stock operations are untouched), and refuses out-of-range or zero-length reads.
+- **`tools/debugbridge.py`** — the host tool (stdlib-only for Wi-Fi; USB needs `pyusb`). `libgphoto2` can't speak `0x90D0`, so it talks raw PTP over USB bulk endpoints **or** PTP-IP over Wi-Fi. It offers `info`, `peek ADDR LEN`, `log`, and a persistent-session `repl` that issues many peeks over one long-lived session. Built against the D7200, proven over Wi-Fi.
+- The build is **`fw/out/d7200-0104-debugbridge/`** (see its README), from the pinned spec `tools/patches/D7200_0104_debugbridge.json` (`selftest` gate 5 rebuilds it to the expected SHA256). It's a debug/experimental build — read the exposure warning below before flashing it.
 
 > **Exposure warning.** A camera flashed with this build exposes its RAM to *any* PTP peer on the active session. With built-in Wi-Fi enabled and paired, that includes Wi-Fi clients, not just a USB tether. A read that faults freezes the PTP task until a battery pull (it's a hang, not damage — nothing is written). It's a debug tool; don't leave it on a camera you then expose to a network.
 
@@ -77,9 +78,9 @@ Separate from the movie work, there's a **read-only RAM-peek** debug capability:
 |---|---|
 | `tools/nkfw.py` | Package tool: decode, CRC, patch, rebuild, self-test |
 | `tools/cave/mkspec.py` | Assembles a patch source (`.S`), checks it against the firmware and writes a patch spec |
-| `tools/cave/*.S` | Patch sources: `co64` (co64 + clip limits + FAT32 guard), `titles`, `hourfield`, `hourauto`, `usbpeek` (debug RAM peek); `archive/` holds older versions |
+| `tools/cave/*.S` | Patch sources: `co64` (co64 + clip limits + FAT32 guard), `titles`, `hourfield`, `hourauto`, `debugbridge` (debug RAM peek); `archive/` holds older versions |
 | `tools/patches/*.json` | Patch specs: every changed byte with its original bytes, pinned to the output SHA256 |
-| `tools/usbpeek.py` | Host tool for the `usbpeek` debug build: read-only RAM peek over USB or Wi-Fi (see above) |
+| `tools/debugbridge.py` | Host tool for the `debugbridge` debug build: read-only RAM peek over USB or Wi-Fi (see above) |
 | `tests/` | Emulator tests (unicorn) that run the real patched code from a built package |
 | `ghidra/scripts/nkghidra.py`, `ghidra/*.json` | Ghidra (pyghidra) driver and the query/map files used for the analysis |
 | `scratch/` | One-off analysis scripts (see `scratch/README.md`) |
