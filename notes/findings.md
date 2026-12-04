@@ -1969,3 +1969,26 @@ So the doubling was purely my decode bug: in LV the plane is **16-bit RGB565** (
 **In-camera overlay scoreboard:** output plane ✅ (`0x1343c900`, **640×480, ARGB8888 in menu / RGB565 in LV**, confirmed = live LCD; black = transparent; panel upscales) · luma source ⬜ (LV JPEG when PTP-driven, or movie-encoder/ISP for standalone) · per-frame hook ⬜ (`lv_struct+0xbe1` candidate). Tooling: `tmp/lv9203/osd.py`, `osd_probe.py`, `planes.py`.
 
 > **Full standalone handover for this feature:** see [`notes/handover-focus-peaking.md`](handover-focus-peaking.md) — self-contained resume doc (goal, pipeline model, every anchor, what's proven/open, the three candidate luma routes, exact next steps).
+
+## 2026-12-05: 64 Mbps patch CONFIRMED live on a D7200 — in **DX** (not just 1.3× crop), and it's ONE shared table
+
+Resolves the long-standing "medium confidence / DX untested on a D7200" caveat from the 2026-11-30 bitrate analysis. The feature-rich production build (hq64 + co64b + xl-titles, records 0,2,4,6,8,10,12 → 64/60 Mbps) is flashed. Analysed real card clips with `ffprobe` (packet sizes → per-second bitrate).
+
+### The DX-vs-1.3× question — answered, it's one table for both
+- **Mapper `FUN_90250426` is crop-blind:** args are only `(size, rate, quality)`, `size` ∈ {0=1080, 1=720, 2=424}. DX-1080 and 1.3×-1080 both pass `size=0` → **same record** (25p → record 6 either way). No crop dimension anywhere in the index.
+- **Encoder builder `FUN_9008a3c4`** reads the live movie-mode struct at **`0x1038baa0`** (`+0x19` size, `+0x1a` rate, `+0x1b` quality, `+0x1c` audio-flag), copies the selected record's `max_bps → cfg[9]`, `avg_bps → cfg[10]` into the encoder config. So the patched values feed the same encoder path regardless of crop. (Consistent with the earlier exhaustive scan: no 2nd bitrate table, and the clamp search found nothing caps a video bitrate.)
+- **⇒ 1.3× crop is NOT required for the 60 Mbps mode. One table drives both DX and 1.3×.**
+
+### Empirical confirmation (real clips, this build)
+| clip | mode | level | avg Mbps | per-s peak | note |
+|---|---|---|---|---|---|
+| DVC_3974/75/76 | 1080/25p (DX, low-complexity) | 4.1 | 24.7–26.5 | ≤33 | looked "stock" — but it was **VBR under-fill**, scene didn't need the bits |
+| DVC_3977 | 1080/50p (1.3× crop only) | 4.2 | 47.4 | — | > stock 50p (42/35) ⇒ patch active |
+| **DVC_3978** | **1080/25p (DX, busy/noisy)** | 4.1 | **46.8** | **84.1** | **10 of 26 s ≥60 Mbps; hottest frame ~106 Mbps-equiv** |
+
+- **DVC_3978 is the decisive one:** a high-detail **DX** 25p scene climbs to avg 46.8, per-second peaks of **84 Mbps**, 10 seconds above 60. So the 64/60 patch is **fully live in DX**, and the earlier ~24 Mbps 25p clips were simply content-limited (Nikon's VBR spends only what the picture needs), **not** crop-limited. The owner's read — *"it just didn't need 60 Mbps"* — is correct.
+- **`max_bps` (64M) is a target/VBV average, not a hard per-second ceiling:** instantaneous seconds hit 84 Mbps and a frame ~106, with the running average pulled back toward the target. This also explains the 50p clip sitting at 47 avg — content-limited, not cap-limited.
+- **Level (4.1 vs 4.2) is frame-rate-driven, not bitrate-driven** (50p's macroblocks/s needs 4.2; 25p fits 4.1 even at 60+ Mbps) — so it is *not* a signal of the bitrate target. Don't read the level as a bitrate cap.
+
+### Net
+Confidence that the D7200 records ~64 Mbps HQ without side effects: **medium → high** (now field-proven on a D7200 in DX, peaks to 84 Mbps/s, clips play back fine). Anchors: table `0x902ccd8c` (record 6 = 1080/25p HQ, `max/avg` at B-offset `0x2ace44/48`); mapper `0x90250426`; encoder builder `0x9008a3c4`; live movie-mode struct `0x1038baa0` (`+0x19/0x1a/0x1b/0x1c`).
