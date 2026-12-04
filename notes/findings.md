@@ -1908,3 +1908,64 @@ The DRAM hunt was chasing something the firmware will simply **hand us over the 
 - **The in-camera overlay (owner's original goal, Rokinon-135 movie LV) is now de-risked:** the **`GetLiveViewImg` 0x9203 handler** internally reads the LV frame from DRAM to JPEG-encode it, so reversing that handler is the direct route to the in-camera LV buffer we couldn't find by scanning — and we now have validated frames + threshold to test an overlay against.
 
 **Next-session fork:** (1) wrap `lvfetch.py` + peak into a live host-side peaking viewer (quick, no flash); or (2) reverse the `0x9203` handler → in-camera LV buffer → flash-based on-LCD overlay (the original goal).
+
+## 2026-12-04 (cont.): fork (2) — the whole PTP-LV stack reversed, and a DECISIVE in-camera result
+
+Chose fork (2): reverse `GetLiveViewImg` → find the in-camera LV buffer for a rear-LCD overlay. Used the pyghidra project (`ghidra/proj d7200_0104`) + capstone on `fw/dec/.../2_b1230_104.bin` (VA = file + 0x90020000, Thumb). Scratch + decomps under `tmp/lv9203/`.
+
+### The PTP operation stack, fully mapped
+- **Dispatch table @ VA `0x9103e684`**, 28-byte records: `+0x0` opcode, `+0x4` flag, `+0x10` shared pre-handler, `+0x14` unique main handler. Found by scanning for the `0x9201/02/03/90c8` opcode words (28-byte stride).
+- Handlers: **`0x9201` StartLiveView → `0x9026128d`**, **`0x9202` EndLiveView → `0x902612f3`**, **`0x9203` GetLiveViewImg → `0x9026166b`** (entry `0x9026166a`), **`0x90c8` DeviceReady → `0x90260c53`**. Shared pre-handler `0x9026111b` gates on LV-running (`FUN_90137cb8`) and returns `0xa00b` when cold — matches the live cold-state code.
+- **StartLiveView** is thin: it just spawns a background **LV task** (`FUN_900782f6(callback=0x90139ec7)`); the capture/encode loop lives in that task + the `0x90137xxx` state machine (state struct `DAT_90137e30 = 0x100caea4`).
+
+### The GetLiveViewImg handler is a CONSUMER, not the capturer
+`0x9026166a` logic: alloc PTP send buffer `r4` (`FUN_901ac3ba` → `*(0x100c311c+4)+0xc`); `memset(0x10422200,0,0x180)` (the LV **header** scratch); register JPEG dest `*(lv_struct+0xc78)=r4+0x180`; then **poll** `FUN_90078698` ("fresh frame?" = frame counter at `lv_struct+0xbe1`) up to 60×/10 ms; on ready, `FUN_90261384` fills the 0x180 header, `memcpy` header to `r4`, read `len=*(lv_struct+0xc7c)`, `send_data(r7, r4, len+0x180)`, respond `0x2001`.
+- **`lv_struct @ 0x10422380`** (field map from `FUN_90261384`): `+0xc72` width, `+0xc74` height, `+0xc7c` JPEG length, `+0xc78` JPEG dest ptr, `+0xbe1` frame-ready counter, `+0x940..+0x946` AF-point array, `+0x5c/+0x5e` a second dim pair.
+- The **producer** is a separate continuously-running pipeline; the GetLV handler never touches pixels. A JFIF/segment-container encoder (`FUN_90262066→FUN_90261d8c→FUN_90261cb2`, ctx `DAT_90262198 = 0x10423de0`) with a 26-entry metadata-provider registry (`DAT_9026edb8 = 0x910b6ab4`, tags `0xdc01..0xde9c`) builds the Nikon LV header TLVs; image planes come via `FUN_90217e82(1/2)` through a runtime object graph. **The YUV source is runtime-allocated, not a static constant** — so it can only be resolved live.
+
+### Live pointer-walk + streaming scans (camera driven over PTP, plain `peek`, safe)
+`tmp/lv9203/drivewalk.py`, `streamscan.py`, `grab.py`. Key live facts (PTP LV **actively streaming**, 640×360):
+- **The LV JPEG output lands at `~0x180d5000`** (`jpeg_dest=0x180d500c`, `jpeg_len≈0x4400`) in the **uncached `0x18` band — CPU-readable**. The producer encodes straight into the PTP send buffer; `enc_ctx 0x10423de0`/`lv_struct 0x10423160` stay zero in this path (that container engine isn't the active encoder).
+- **Streaming liveness scans** (read-twice-while-streaming, the raster must change from sensor noise): full uncached band `0x12..0x28` → **only two live regions**: the JPEG output (`~0x180d6000`), and a per-frame high-entropy block at **`0x139c9000..0x139e8000` (~128 KB)**. Grabbed `0x139c9000` and rendered as luma at 320/640/384/256 widths → **pure noise, no pictorial structure at any width** → it is ISP **statistics** (AF/AE), not the image.
+
+### DECISIVE (now confirmed *during active streaming*, not just idle)
+**There is no plain pictorial luma/YUV raster for the LV image anywhere in CPU-visible DRAM.** The LV image is CPU-readable *only* as the compressed **JPEG at `~0x180d5000`**. This upgrades the earlier idle-state HW-stream conclusion: even with the readable pipeline hot, no raster materializes. A flashed in-camera overlay therefore **cannot** Sobel a DRAM luma directly.
+
+### The resulting in-camera overlay design (the viable path)
+1. **Hook** the LV JPEG producer completion (frame-ready counter `lv_struct+0xbe1`), or the rear-LCD LV task's per-frame point.
+2. **Luma** = decode the LV JPEG in-camera. Fast trick: pull only each 8×8 luma block's **DC coefficient** → a free ~80×45 luma (no IDCT) for coarse peaking; full-decode for fine. Firmware already has a JPEG decoder (playback).
+3. **Sobel L1 → threshold** (validated `thr≈120`, see prior section) → peaking mask.
+4. **Draw** the mask into the **OSD overlay plane** (the CPU-writable plane HW composites onto the rear LCD — same one AF points/grid use).
+
+### Remaining RE targets (next session), with anchors
+- **In-camera JPEG decoder entry** (playback path) — to turn the `~0x180d5000` JPEG (or a rear-LV equivalent) into luma.
+- **OSD overlay plane** — writer + format + geometry; prior notes flagged the compositor plane array `0x102ec5b0` as OSD-only, which is exactly what we want to write into.
+- Anchors already pinned: dispatch table `0x9103e684`; GetLV handler `0x9026166a`; `lv_struct 0x10422380` (`+0xbe1` hook, `+0xc78/c7c` JPEG ptr/len); JPEG buffer `~0x180d5000` (uncached, readable); ISP-stats buffer `0x139c9000`; LV state `0x100caea4`.
+- Tooling: `tmp/lv9203/{disasm.py,reg.py,rd.py,drivewalk.py,streamscan.py,grab.py}` + decomp dumps `tmp/lv9203/c2..c5/decomp.c`. Reports via `ghidra/scripts/nkghidra.py report|insnscan ghidra/proj d7200_0104 <query.json> <out>`.
+- Git note: this work's commit was fast-forwarded onto `main` (`4478624`) after PR #1 merged; `main` is clean and pushed.
+
+### 2026-12-04 (cont.): OUTPUT SIDE SOLVED — the rear-LCD OSD overlay plane, found & confirmed
+Peeked the compositor plane array `0x102ec5b0` (cached band, plain `peek`) and decoded the active plane descriptor:
+- `+0x30 = 0x280` **width 640**, `+0x34 = 0x1e0` **height 480**, `+0x38 = 0xa00` **stride 2560**, `+0x3c = 0x20` **32 bpp** → 640×480 **ARGB**.
+- **`+0x40 = 0x1343c900` = the OSD framebuffer pointer** (uncached `0x13` band, readable). `+0xa0..+0xbc` = eight **display-list** pointers (`0x13c62aa0…`, float coords) — the OSD is drawn as vector command lists that rasterize into the framebuffer.
+- **CONFIRMED by grabbing the full 640×480×4 buffer and rendering** (`tmp/lv9203/osd_probe.py` → `osd_opaque.png`): it is **pixel-for-pixel the live rear LCD**. First grab = the Wi-Fi menu ("Network connection ON / Connected to smart device", crisp 640×480). Second grab after changing the screen = the **live-view shooting overlay** (M, 1/25, F3.5, ISO 2500, exposure meter, Wi-Fi icon). Nonzero density tracked the screen (52% menu → 3.5% sparse LV overlay).
+- **Key for peaking:** the black regions of this plane are **transparent (alpha 0)** — HW composites the live image underneath. So a flashed patch writes ARGB peaking pixels into `0x1343c900` at the (currently-transparent) edge locations and they appear on the LCD **over** the live view. **This is the complete on-LCD output path — no ISP tap required for output.** (Write needs a flash; the debug bridge is read-only.)
+- Curiosity to resolve: the LV info overlay rendered **doubled side-by-side** in the opaque dump while the menu was perfect at 640×480 — likely a half-width LV render or a capture tear; a format detail, doesn't change the plan.
+
+### 2026-12-04 (cont.): the "doubling" SOLVED — OSD plane reconfigures ARGB8888 → RGB565 between modes
+Re-ran the plane-descriptor scan (`tmp/lv9203/planes.py`) and compared the two grabs: the **same framebuffer `0x1343c900`** is described by **different format fields depending on screen mode** (the descriptor at `0x102ec5e0` is live-rewritten per mode):
+
+| mode | width | height | stride | bpp | format |
+|---|---|---|---|---|---|
+| **menu** (first grab) | `0x280`=640 | `0x1e0`=480 | `0xa00`=2560 | `0x20`=32 | **ARGB8888** → rendered pixel-perfect |
+| **live view** (second grab) | `0x280`=640 | `0x1e0`=480 | `0x500`=1280 | `0x10`=16 | **RGB565** → I read it as 32bpp ⇒ **doubled side-by-side** |
+
+So the doubling was purely my decode bug: in LV the plane is **16-bit RGB565** (stride `0x500` = 640×2), and `osd_probe.py` reads it as 640×480×**4** → two display rows packed into each rendered row → the side-by-side artifact. Nothing wrong with the buffer.
+
+- **Resolution note (owner's "the panel is higher-res than 480p, at least double"):** the OSD is **authored at 640×480** in *both* modes (the menu render is pixel-exact at 640×480, proving the authoring grid); the physical rear panel is higher-res and the compositor/scaler **upscales** the 640×480 OSD to it. For peaking this is a non-issue — we draw marks in the 640×480 OSD grid and the HW upscales them along with its own graphics. Map edge coords from LV-image space → the 640×480 OSD grid.
+- **No second readable image-plane framebuffer** exists: the scan of the plane array (`0x102ec400..+0x600`) found only this one OSD plane (→ `0x1343c900`) plus its display-list / GUI-bitmap pointers. This re-confirms the LV *image* is a HW-composited layer with **no DRAM raster** — so output is this one OSD plane, and the luma source is still the open item.
+- **RGB565 transparency for peaking:** RGB565 has no alpha, so in LV the plane composites by **color-key** (black `0x0000` = transparent, shows the live image through). ⇒ peaking patch writes **red `0xF800`** at edge pixels, leaves the rest **black** → classic red peaking over the live view. (In menu/ARGB mode transparency is true alpha=0; the LV path is the one that matters for the aid.)
+
+**In-camera overlay scoreboard:** output plane ✅ (`0x1343c900`, **640×480, ARGB8888 in menu / RGB565 in LV**, confirmed = live LCD; black = transparent; panel upscales) · luma source ⬜ (LV JPEG when PTP-driven, or movie-encoder/ISP for standalone) · per-frame hook ⬜ (`lv_struct+0xbe1` candidate). Tooling: `tmp/lv9203/osd.py`, `osd_probe.py`, `planes.py`.
+
+> **Full standalone handover for this feature:** see [`notes/handover-focus-peaking.md`](handover-focus-peaking.md) — self-contained resume doc (goal, pipeline model, every anchor, what's proven/open, the three candidate luma routes, exact next steps).
