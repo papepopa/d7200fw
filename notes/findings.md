@@ -1702,8 +1702,147 @@ Across the 3 good burst captures, **every `+0x38` held a single steady value —
 
 > **`slot+0x38` is a static/default base pointer in the display config, NOT the live per-frame framebuffer.**
 
-So, against the resumed note's framing, `slot+0x38` and `layerobj+0x2c` are **not the same live buffer**: `slot+0x38` = config; the live per-frame YUV is the `layerobj+0x2c` field (via `FUN_9010ff98`), and that luma sits in the write-back-cached `0x10xxxxxx` band → **reads stale to the host** (consistent with Leg 1 + the MMU map). The only host-visible continuously-DMA'd plane remains the `0x13308000` s16 already ruled out as a focus signal.
+So, against the resumed note's framing, `slot+0x38` and the live buffer are **not the same**: `slot+0x38` = config; the live per-frame YUV is the `layerobj+0x30` field [**corrected** by the 2026-12-03 static dig below — earlier drafts said `+0x2c`, but `+0x2c` is the descriptor's back-pointer to the layerobj, not the buffer], and that luma sits in the write-back-cached `0x10xxxxxx` band → **reads stale to the host** (consistent with Leg 1 + the MMU map). The only host-visible continuously-DMA'd plane remains the `0x13308000` s16 already ruled out as a focus signal.
 
 ### Where this leaves Q2 / (A')
 - **Host-observable half of Q2: closed.** Peek cannot watch the true live YUV flip (cached band), and `slot+0x38` is not it.
-- **Remaining:** the live layer's exact **id / format / pitch** must come from the `layerobj` behind `FUN_9010ff98(dev,layer)` → `layerobj+0x2c` — a **read-only static dig, camera-free**, not more peeking. This is link-independent and dovetails with Q1 (the per-LV-frame compositor caller). (A') shape otherwise unchanged; in-camera code reads the cached luma with a cache-invalidate, never a wall.
+- **Remaining:** the live layer's exact **id / format / pitch** must come from the `layerobj` reached at frame time — a **read-only static dig, camera-free**, not more peeking. This is link-independent and dovetails with Q1 (the per-LV-frame compositor caller). (A') shape otherwise unchanged; in-camera code reads the cached luma with a cache-invalidate, never a wall. **→ Done in the next section (2026-12-03 static dig): buffer = `layerobj+0x30`, format/kind via ROM tables.**
+
+## 2026-12-03: focus peaking Q2 — static dig closes the layerobj layout (camera-free, read-only)
+
+Static disassembly of the `FUN_9010ff98 → FUN_9010f9da → FUN_90110352` chain in `fw/dec/D7200_0104/2_b1230_104.bin` (VA = file off + `0x90020000`). Authoritative instructions via `scratch/thumbdis.py` (literal-pool resolution); ROM tables + the `devmap` byte read directly from the B image. **Nothing built, patched, committed or flashed.** This closes the camera-free half of Q2 teed up directly above.
+
+### Correction to the resumed/Q2 framing
+"Live frame buffer = `layerobj+0x2c`" was a **misread** and is superseded. `FUN_90110352` sets `descriptor[0xb] = layerobj` (i.e. `descriptor+0x2c` = the descriptor's **back-pointer** to the layerobj). The commit funcs `FUN_9011059c`/`FUN_901104e2` read `*(descriptor+0x2c)` to *recover* the layerobj, then take its kind from `*layerobj`. **The live frame buffer pointer is `layerobj+0x30`** (copied to `descriptor+0x08` on image-kind layers).
+
+### Slot-table math (from raw Thumb, not the decompiler)
+- `FUN_9010ff98(dev, layer)` → `FUN_9010f9da(layer, dev)`; returns `[slot+0x08]`.
+- `slot = 0x101b6c88 + devmap[dev]*0x100 + layer*0x40` (dev stride `0x100`, layer stride `0x40`; guards `layer<4`, `dev!=0`). Literals: `DAT_9010fd00 = 0x100ad020` (devmap), `DAT_9010fd08 = 0x101b6c88` (slot base).
+- **`devmap` is ROM-backed, read statically:** VA `0x100ad020` ∈ RAM4_data (boots from ROM src `0x9116f920`, file off `0x114f920`) = `[0, 0, 1, 0, …]`. So **dev1 → block `0x101b6c88`, dev2 → block `0x101b6d88`**. The Q2 recon's "dev0/dev1" blocks are really **dev1/dev2** as the firmware indexes them.
+
+### Descriptor builder `FUN_90110352(layer, layerobj, descriptor)` — fully decoded
+- `fmt  = romFmtTbl[layerobj[1]]` → `descriptor+0x00`
+- `kind = romKindTbl[layerobj[0]]` → `descriptor+0x04`
+- **kind 3** (full image): `+0x08 = layerobj+0x30` (**buffer**); `+0x0c←+0x10`, `+0x10←+0x14` (dims); `+0x14←+0x20`, `+0x18←+0x28`, `+0x1c←+0x18`, `+0x20←+0x1c`, `+0x24←+0x24`, `+0x28←+0x2c` (scale/clip).
+- **kind 2/5**: `+0x08 = layerobj+0x30` (**buffer**); `+0x0c←+0x10`, `+0x10←+0x14`, `+0x14←+0x20`, `+0x18←+0x28`.
+- **overlay layers** (mode 2/3): no buffer; `+0x00 = romFmtTbl[layerobj[0]]`, `+0x08←+0x10`, `+0x0c←+0x14`, `+0x10←+0x18`, `+0x14←+0x1c`.
+- always: `descriptor+0x2c = layerobj` (back-pointer).
+
+### ROM decode tables (read from the B image)
+- per-layer mode @ `0x902ccbbc` = `[0,1,2,3,5,6,4,0, 3,3,2,2,2,0,0,0]` (selects the builder branch per layer; 0/1 = image, 2/3 = overlay)
+- kind table @ `0x902ccbcc` = `[3,3,6,5,2,0,1,0]`
+- format table @ `0x902ccbe8` = `[0,1,2,0, 0x0004c800,0, 0x00096400,0, 0x0001d400,0]`
+
+### Commit path confirms (`FUN_9011059c` / `FUN_901104e2`)
+`layerobj = *(descriptor+0x2c)`; `kind = *layerobj`; `FUN_9010f01e(unit, mode, kind, layerobj, …)` posts to the display driver. So the **layerobj is the struct the compositor hands in at frame time** (register-threaded through `param_3`/the descriptor), **not** a value parked in the static `0x101b6c88` table — that table holds dims (`+0x00/+0x04`), a kind code (`+0x08`), shared-cfg (`+0x30`), and the static image-band base (`+0x38`, the field proven static in the Q2 peek above).
+
+### Where this leaves (A')
+- **The live buffer is reached off the register layerobj: `+0x30` = YUV base, `[0]`/`[1]` = kind/format indices into the ROM tables above, dims at `+0x10/+0x14`.** No fixed address to chase — a per-frame compositor hook holds the layerobj in a register.
+- Favorable for (A'): a hook at `FUN_90110424`/`FUN_9011059c` sees the live layerobj every frame → buffer + dims + format all derivable there.
+- **Loose end:** `FUN_9010ff98` returns `[slot+0x08]` and the lock derefs it only when it equals the caller's struct, yet the live peek showed `slot+0x08` = small kind codes → it behaves as a registration/validation sentinel when idle. Does not change the buffer-offset result; dovetails with Q1 (which caller fires per LV frame).
+
+## 2026-12-04: focus peaking (A') — full-RAM peek, live plane render + focus test, MIPU pipeline ID
+
+Session over the full-RAM debug bridge (op `0x90d0`, read-only; peek range widened to `0x10000000`–`0x27FFFFFF`). Camera in **DX movie live view**, aimed at a high-contrast target (Klipsch RP-600M II mid/bass driver — a bold circle, ideal for a focus signal). **Nothing built, patched, committed or flashed.** Scratch under `tmp/postflash/` (`live_*.bin`, `blur_*.bin`, `r_*/L_*/luma32_*.png`). This is the empirical counterpart to the 2026-12-03 static dig: it renders the actual host-visible planes and physically tests for a focus-correlated signal.
+
+### Every host-visible compositor plane rendered (none is the live image)
+Dumped each `slot+0x38` buffer at `0x96000` B and rendered under multiple dim/format guesses:
+
+| buffer | slot / kind | rendered content | verdict |
+|---|---|---|---|
+| `0x1343c900` | dev1-L1, kind 2, 640×480 | **the OSD overlay** — mode icons, AF-S, face box, `1080 25p`, DX, `1/25 F4 ISO AUTO 4000`, Wi-Fi glyph | graphics/OSD, **visual proof kind 2 ≠ luma** |
+| `0x137add00` | dev1/2-L0, kind 3, 640×480 | 4-byte-period vertical-stripe **mask pattern** (even byte 0, odd byte patterned) | static mask/config, **not pixels** |
+| `0x13762d00` | dev1-L3, kind 6, 640×480 | speckle + horizontal banding; **byte-identical across two captures (0 bytes differ)** | 100% static |
+| `0x13568900` | dev2-L1, kind 2, 960×540 | **all zeros** | inactive in this mode |
+
+This is the **visual confirmation** of the 2026-12-03 result: `slot+0x38` is static config, not the live framebuffer. The kind-3 "scaled-image layer" base `0x137add00` renders as a *mask pattern*, not a photograph — so the live image is categorically **not** parked at any `slot+0x38`. The slot table was byte-identical in DX vs the earlier 1.3× state, so it is mode-independent config.
+
+### `0x139e0000` — live, but per-frame stats, not a raster
+A separate non-slot buffer flagged earlier as the only live `0x13`-band candidate. Peeked `0x96000` B twice (frames seconds apart):
+- Only the **first 32 KB** is live (block 0 changes ~95% of its bytes/frame); the remaining ~568 KB is static.
+- Banding sits at the same relative position under **every** reshape width → structure is periodic in the **byte stream**, not tied to any image width → **record-structured** (per-frame histogram / metering / AF-zone sums), not a 2-D raster.
+- **Focus test (the decisive one):** captured sharp, then hard-defocused at the same framing (a cat photobomb mid-test was discarded and the blur re-grabbed). Aggregate energy on the live 32 KB was **unchanged** — `highfreq(|Δ|)` 67.4 (sharp) vs 67.5 (blur), mean/`%>128` flat. A luma or edge map **must** lose high-frequency energy when defocused; this does not. → **not a focus signal.**
+
+### Verdict for (A')
+**No host-peekable luma or focus-correlated edge framebuffer exists in DRAM.** Every host-visible `0x13xxxxxx` plane is OSD/graphics/mask; the one live `0x13`-band buffer is metering stats. This **reinforces** the 2026-12-03 model rather than competing with it:
+
+> The live YUV rides `layerobj+0x30` in the **write-back-cached `0x10xxxxxx` band**, which **reads stale to the host peek** (no cache-invalidate on the bridge path). So the host bridge structurally *cannot* watch the live frame — but **in-camera patch code can**, by reading `layerobj+0x30` with a cache-invalidate at a per-LV-frame compositor hook (`FUN_90110424`/`FUN_9011059c`, Q1). (A') stays viable; it was never going to be driven from the host.
+
+### MIPU/ISP pipeline identified (C++ RTTI strings, B image)
+The LV image path is a **hardware MIPU ISP** exposed as C++ class names in the `ImageCalc` LV namespace — code configures HW registers (color matrices, gains; e.g. `FUN_9110e836` writes coeffs via `FUN_9110f262(reg,&vals,n)`, `1.0f=0x3f800000`), it does **not** process pixels in DRAM:
+
+`CMipuDebayerLv` → `CMipuColorLv` → `CMipuNRLv`/`CSFltNRLv` → `CMipuEdgeLv`/`CMipuApertureEdgeLv` → `CMipuMainLv`/`CImageCalcMainLv`.
+
+String VAs: `0x910b91b8` CMipuEdgeLv · `0x910b91d2` CMipuMainLv · `0x910b923a` CMipuColorLv · `0x910b9317` CMipuDebayerLv · `0x910b943d` CImageCalcMainLv · `0x910b95da` CMipuApertureEdgeLv · `0x910b978c` CMipuNRLv · `0x910b97e8` CSFltNRLv · `0x910b96b1` CInitLv.
+
+### Compositor plane programmer (from prior static dig this session)
+- `FUN_91107a68(cfg)` — generic plane programmer. HW plane descriptor base `DAT_91107e6c = 0x100a8ae8`; writes buffer ptr at `+0x28` (= `0x100a8b10`), geometry `+0x34..+0x40`, format selector `+0x2c/+0x30`. **This descriptor drove the OSD plane** (confirmed by the `0x1343c900` render above), i.e. it is the *graphics* path.
+- `FUN_91116398(cfg, bufdesc, …)` — plane-submit API; stores `bufdesc` into `cfg+0x454`, calls `FUN_91107a68`.
+- `FUN_911163f0` — VSYNC flip; swaps double-buffer ptrs, pokes HW regs via `FUN_91108056(0x21,…)`/`FUN_911080ee(0x41,0)`.
+- Live plane-config context pointer `DAT_9110eca8 = 0x100a8af8` (→ active plane object; `+0x454` buffer desc, `+0x58..0xa0` color matrix).
+
+### Next (both camera-free, static)
+1. **Video-layer descriptor trace.** `FUN_91107a68`/`0x100a8ae8` is the *graphics/OSD* descriptor. Find its **sibling that programs the image/video layer** — that pins where the live frame's source actually is (DRAM buffer in the cached band, or an on-chip ISP→display stream). This is the decisive unknown for whether in-camera luma read is a simple cache-invalidate load.
+2. **MIPU edge stage.** Probe `CMipuApertureEdgeLv`/`CMipuEdgeLv` config for a DRAM output — if the hardware already writes an edge/sharpness map we can threshold+paint, (A') reuses it instead of a CPU Sobel.
+
+## 2026-12-04 (cont.): commit-path hook site, compositor fixed-global chain, cache facts, debug-bridge v3 spec
+
+Pure static dig over `fw/dec/D7200_0104/2_b1230_104.bin` (VA = file off + `0x90020000`), authoritative Thumb via `scratch/thumbdis.py` + capstone. **Nothing built, patched, committed or flashed.** This closes the three build-prerequisite items teed up above and pins a concrete, low-risk enhanced debug build.
+
+### Commit function `FUN_9011059c` fully decoded → the image-only hook site
+Register map: `r0/sl`=unit-selector, `r1/fp`=layer index, `r2/r7`=descriptor, `r3/r8`=param3. At `0x901105c6` `r5 = romModeTbl[layer]` (`modeTbl @ 0x902ccbbc`). Branches: mode 0/1 (**image**) → `0x901105e8`; mode 2/3 (overlay) → `0x901105f0`.
+
+- **`0x901105e8` (image path, fires once per image-layer commit):** `fe6a ldr r6,[r7,#0x2c]` (r6 = layerobj = `*(desc+0x2c)`), then `96f800c0 ldrb.w ip,[r6]` (ip = kind index = `*layerobj`), then `00e0 b 0x901105f2`.
+- The **clean hook** is to steal those 8 bytes (`0x901105e8..0x901105ef` = `fe6a 96f800c0 00e0`) → `b.w cave` + 2 nops; the cave replicates `ldr r6,[r7,#0x2c]` / `ldrb.w ip,[r6]`, does its work, then `b.w 0x901105f2`. This path is reached **only** for image layers (mode∈{0,1}), so no filtering is needed and overlay commits are untouched.
+- Live regs at that PC: **r0 = layer index (live, used at `0x90110606`)** — must be preserved; r1/r2/r3 are dead-and-reassigned (clobberable, but a `push/pop {r0-r3}` around any scratch use is the zero-reasoning-risk choice). r6/ip must exit set (the original code consumes them downstream).
+- From layerobj in the hook: buffer = `[r6+0x30]`, width = `ldrh [r6+0x10]`, height = `ldrh [r6+0x14]`, kind = `ip`, format index = `ldrb [r6+1]`.
+
+### Compositor plane-submit uses a FIXED global (no register-only handle after all)
+`FUN_91116398(cfg, bufdesc, …)` (plane-submit) and `FUN_911163f0`/`0x91116408` (VSYNC flip):
+- **Fixed global `DAT = 0x100f07b4`**: `[0x100f07b4 + 8]` = the **active plane-config object** (`str r0,[r4,#8]` on submit); `[0x100f07b4 + 4]` = a ready flag.
+- `[cfg + 0x454]` = that plane's **buffer descriptor** (`movw r2,#0x454; str r1,[r2,r0]`; restored on failure at `0x911163d6`).
+- The flip (`0x91116408`) programs HW from a bufdesc-like object: `ldr r0,[r4,#0x14]; lsrs r2,r0,#6; str r2,[r8]` → **buffer base = `[obj+0x14]`, written to the HW DMA-base register as `base >> 6`** (64-byte-aligned). `[obj+0x28]` is the pending-flip flag, `[obj+0x1c]`/`[obj+0x24]` alternate sources.
+- **Consequence:** the live frame's buffer address is reachable from a fixed global (`0x100f07bc → +0x454 → … +0x14`), *and* from the HW DMA-base register (readable as `reg<<6`). So a grab needs **no persistent writable scratch and no hook** — a stateless PTP op (or even a host-side peek-chase) can find the buffer. `0x100f07bc` holds *whichever* plane submitted last (OSD or image), so the host must verify kind, or read the image plane's own cfg object; pinning the image cfg object address is the one remaining trace (the OSD cfg was `0x100a8ae8`, live plane-config ctx `0x100a8af8`).
+
+### Cache facts (authoritative, from ROM)
+- Sole cache-maintenance-by-address op in the whole B image is one **`DCCMVAC` (clean) at `0x900201b0`** (`07ee3a3f mcr p15,0,r3,c7,c10,1`). **No `DCIMVAC`/`DCCIMVAC` (invalidate / clean+invalidate) by MVA exists to call.**
+- Its loop (`0x900201ac`): `add r3,r0,r1,lsl#2 / mcr … / adds r1,#8 / cmp r1,r2 / blo`, closing `dsb sy` → **data cache line = 32 bytes (`0x20`)**.
+- To read a DMA-filled (ISP→DRAM) buffer coherently the CPU must **invalidate** (not clean — clean would write stale CPU lines back over fresh DMA data). Since no ROM `DCIMVAC` exists, an in-camera read must **inline** `mcr p15,0,rX,c7,c6,1` stepping `0x20`, bracketed `dsb sy` … `dsb sy; isb sy`. mkspec permits `mcr`/`dsb`/`isb` (only `blx`, `bx`≠lr, literal loads, pc writes are banned) but it is **untested in a cave**. The LV buffer never being CPU-written makes invalidate-only safe. If the buffer instead lives in the uncached `0x12000000+` band (where big DMA pools sit, 2026-12-01 MMU note), **no cache op is needed at all** — plain reads are coherent. The debug op below settles which.
+
+### Enhanced debug bridge v3 — spec (NOT built/flashed)
+Design goal: smallest, lowest-risk flashable superset of v2 that lets the host (1) read HW registers and (2) read the cached DRAM band coherently, so we can find and dump the live frame **without** a per-frame hook or self-modifying scratch. All new ops are **stateless, read-only, and write only the PTP shared buffer + `[sp]`** — exactly v2's trust surface. v2 (op `0x90D0`) is left byte-for-byte intact; new ops are opt-in opcodes, so flashing v3 changes no existing behaviour.
+
+- **`0x90D0` peek** — unchanged (RAM `0x10000000..0x27FFFFFF`, cached-band reads may be stale).
+- **`0x90D1` peekio** — HW-register read. Allowlist `[0x08000000, 0x08010000)` (the compositor window incl. `0x08004000`), per-call len capped to `0x1000`, word-aligned `ldr`/`str` loop (not `memcpy`, to avoid bursts/unaligned on device memory). **Risk:** device reads can have side effects (clear-on-read/FIFO); window kept deliberately narrow; widening is a one-line constant change. This is the "read the hardware" capability — e.g. the compositor DMA-base register → `reg<<6` = the live buffer address, with certainty.
+- **`0x90D2` peekc** — cached peek: same RAM range/clamp as `0x90D0`, but prepends an inline `DCIMVAC` invalidate over `[addr&~0x1f, addr+len)` (step `0x20`, `dsb`/`isb`) before the copy, so a write-back-cached DMA buffer reads coherently in-camera. **Experimental** (untested cave cache-op); invalidate-only is safe for ISP buffers the CPU never writes.
+
+**Bring-up order (cheapest first):**
+1. Host-only, **no new flash**: with v2, peek `0x100f07bc`, follow `+0x454` and `+0x14`, dump the pointed buffer. If it is in the uncached `0x12+` band it reads live → whole question closed with zero build.
+2. If stale/garbage → flash v3, use `peekio` to read the compositor DMA-base reg (exact live address), then `peekc` to dump it coherently. That dump feeds `tmp/fp-validator/peak.py --luma` → proves (A') leg 1 (read live luma) end to end.
+3. Persistent commit hook (`0x901105e8`, above) stays the fallback, needed only if the buffer proves reachable **solely** via the register-threaded layerobj — then the writable-scratch/cave-RW question must be solved first.
+
+## 2026-12-04 (cont.): v3 flashed + camera session — peekio froze, peekc proven, no fixed-global video raster
+
+**v3 was flashed by the owner** and the camera run live (DX movie LV, aimed at the Klipsch woofer). All reads here are real camera data over Wi-Fi/PTP-IP. Scratch in `tmp/postflash/`.
+
+### `peekc` (0x90D2) — PROVEN on silicon; `peekio` (0x90D1) — FROZE the camera
+- **`peekc` works.** Re-read a static buffer (`0x1343c900`, 0x200 B) with both `peek` and `peekc`: byte-identical, no fault, no stall. The inline `DCIMVAC` loop (`07ee360f mcr p15,0,r0,c7,c6,1`, `dsb`/`isb`) runs fine in a cave. The cache op is de-risked. `peekc` is the tool for reading cached DMA buffers coherently in-camera.
+- **`peekio` froze the PTP task.** `peekio 0x08004000 0x200` never returned (>10 s timeout) and wedged the camera — recovered by a **battery pull** (no damage; read-only patch writes nothing). A plain CPU `ldr` from that compositor MMIO either faults, has a read-side-effect that stalls, or `0x08004000` is simply not a CPU-readable register. **Do not use `peekio` again** until the correct base + the specific readable register offsets are pinned statically (or drop the MMIO route). The narrow allowlist did not save it — the address itself is the hazard.
+
+### No fixed-global DRAM holds the live video raster (decisive)
+Chased every fixed global that could park the live frame; all point only at OSD/graphics:
+- **Submit global `0x100f07b4`:** `+8 = 0xc3c47d70` is a recurring **handle/magic**, not a pointer (same value in `0x100a8ae8+0x10` and `0x100a8af8+0x00`). The earlier "`+8 → +0x454 → +0x14`" chase was built on a misread of this global's shape — there is no pointer to chase.
+- **Compositor descriptors `0x100a8ae8` / `0x100a8af8`:** both currently describe the **OSD** — buffer `0x1343c900`, 640×480 (`+0x34/+0x38` or `+0x24/+0x28`), pitch `0x500 = 1280` (= 640×2).
+- **Compositor plane array `0x102ec5b0`** (planes at `+0x30/+0x4c/+0x68/+0x84`, written per-frame by the builder around `0x9110ab7a`; submits via `FUN_91116398` @ `0x9110abd0`/`0x9110ac9e`, flip via `FUN_91116408` @ `0x9110ad5e`): **only plane 0 is active** = OSD `0x1343c900`, 640×480, pitch 1280, fmt 0x10. Planes 1–3 are empty (`0xffffffff`). (A list of 12 small pointers at `+0xa0`, `0x13c64040`/`0x13c65000` at 0x60 stride, are control blocks, not rasters.)
+- **`FUN_9010f01e` (HW-post) parks nothing:** the `layerobj` (param 3) lives on its stack (`[sp,#0x64]`), is written back into (`strd …,[r0,#8]`) and threaded into the lower driver `FUN_9010cbe8(4, unit, kind, cmdstruct, …)`; it never stores `layerobj` or `layerobj+0x30` to a global. The buffer isn't even read here (only dims `+0x10/+0x14`).
+
+**Conclusion:** the live video reaches the display as a **HW ISP→compositor stream and/or a buffer reachable only off the register-threaded `layerobj+0x30`** at the display-layer commit — never from a fixed DRAM address. A host peek-chase cannot reach it. The commit hook is therefore the only DRAM route, and it is also the decisive experiment: capture `layerobj+0x30`, `peekc` it, and see whether it is a real video raster (→ (A') via CPU Sobel) or a stream handle / tiny struct (→ (A') must tap the ISP/MIPU hardware).
+
+### The writable-scratch blocker is SOLVED (no cave-RW gamble needed)
+The firmware **debug log ring at `0x100f5a74`** (`0x800` slots × `0x40` = 128 KiB) is **idle** — `log` reports write index 0 (logging off), confirmed on the live camera. It is purpose-built **writable DRAM**. A commit hook can stash into it (well away from the control block `0x100a1bb0`), and the host reads it back with the proven `peek`. No write to the firmware `.text`/cave region, so the unresolved cave-RW/MMU question is sidestepped entirely.
+
+### v4 commit-hook design (camera-free to build; NOT yet built/flashed)
+- **Hook** the image-only commit path at **`0x901105e8`** (steal `ldr r6,[r7,#0x2c]; ldrb.w ip,[r6]; b 0x901105f2`, 8 B → `b.w cave` + nops; replicate in cave). Fires once per image-layer commit (mode∈{0,1}); overlay commits untouched. Preserve regs with `push/pop {r0-r3}` (r0 is live = layer index).
+- **Stash** to the idle log ring: `{magic, ++framecount, layerobj, [layerobj+0x30]=buf, [layerobj+0x10]=width (u16), [layerobj+0x14]=height (u16), [layerobj]=kind, [layerobj+1]=fmt}`.
+- **Flush:** the ring is in the write-back-cached `0x10` band, so after writing the stash the hook must **clean** those lines to DRAM (inline `DCCMVAC`, `mcr p15,0,rX,c7,c10,1`, 32-B step, `dsb sy` — the exact ROM form at `0x900201b0`) or the host `peek` reads stale. (`peekc`/invalidate is for the *read* side; the *writer* must clean.)
+- **Use:** host `peek`s the stash → learns `buf`/dims/`framecount` (framecount proves it's live) → `peekc buf (width*height*2)` → the live frame → `tmp/fp-validator/peak.py --luma`. This is exactly (A') leg 1.
