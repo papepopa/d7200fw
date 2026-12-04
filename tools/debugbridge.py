@@ -1,14 +1,24 @@
 #!/usr/bin/env python3
-"""Read camera RAM via the debugbridge patch (vendor PTP operation 0x90D0), over USB or Wi-Fi.
+"""Read camera RAM and HW registers via the debugbridge patch (vendor PTP ops 0x90D0/0x90D1/0x90D2), over USB or Wi-Fi.
 
-Host side of tools/cave/d7200_0104_debugbridge.S. Speaks raw PTP (libgphoto2 does not
-know op 0x90D0) over either transport:
+Host side of tools/cave/d7200_0104_debugbridge.S (v2) and d7200_0104_debugbridge_v3.S (v3).
+Speaks raw PTP (libgphoto2 does not know these opcodes) over either transport:
   * USB   - bulk endpoints via pyusb (needs the right cable; stop gvfsd-gphoto2 first).
   * Wi-Fi - PTP-IP over TCP to the camera's Wi-Fi AP (default 192.168.1.1:15740).
-Opens a session and issues 0x90D0 with two uint32 parameters (address, length); the
-camera returns [address, address+length) in the data phase. Read-only: it never
-writes camera memory, and only ever issues GetDeviceInfo, OpenSession, CloseSession
-and the 0x90D0 read.
+Each read op takes two uint32 parameters (address, length); the camera returns
+[address, address+length) in the data phase. Read-only: it never writes camera memory,
+and only ever issues GetDeviceInfo, OpenSession, CloseSession and the read ops:
+  * peek   (0x90D0) - RAM 0x10000000..0x27FFFFFF. On v2 and v3. Cached-band reads may be stale.
+  * peekio (0x90D1) - HW-register window 0x08000000..0x08010000 (the compositor, incl. 0x08004000).
+                      v3 only. Word-granular; small len caps apply. Device reads can have side effects.
+  * peekc  (0x90D2) - RAM read with a D-cache invalidate first, so a write-back-cached DMA
+                      buffer reads coherently. v3 only.
+peekio/peekc need a camera flashed with v3; on v2 (or stock) they return Operation_Not_Supported.
+
+v4 (tools/cave/d7200_0104_debugbridge_v4.S) adds a per-frame LV-commit hook that stashes the live image
+layer's handle; the `stash` / `grab` commands read it:
+  * stash          - print {framecount, layerobj, buf, width, height, kind, fmt} the hook captured.
+  * grab [-o FILE] - dump the live frame the stash points at (peek the stash, then peekc the buffer).
 
 Requires a camera flashed with the debugbridge patch. On a stock camera 0x90D0 returns
 Operation_Not_Supported (0x2005) and this tool reports that.
@@ -27,6 +37,9 @@ Usage:
     # Wi-Fi:
     python3 -I tools/debugbridge.py --wifi info
     python3 -I tools/debugbridge.py --wifi 192.168.1.1 peek 0x100f5a74 0x20000 -o ring.bin
+    # v3 ops: read a HW register, or a cache-coherent RAM buffer:
+    python3 -I tools/debugbridge.py --wifi 192.168.1.1 peekio 0x08004000 0x400
+    python3 -I tools/debugbridge.py --wifi 192.168.1.1 peekc 0x10abcd00 0x50000 -o frame.bin
     # Persistent session (many ops over ONE session, no reconnect churn):
     python3 -I tools/debugbridge.py --wifi 192.168.1.1 --iface wlp62s0 repl
 
@@ -47,10 +60,18 @@ OP_GET_DEVICE_INFO = 0x1001
 OP_OPEN_SESSION = 0x1002
 OP_CLOSE_SESSION = 0x1003
 OP_PEEK = 0x90d0
+OP_PEEKIO = 0x90d1                    # v3: read a HW-register window (0x08000000..0x08010000)
+OP_PEEKC = 0x90d2                     # v3: read RAM with a D-cache invalidate first
+RAM_LO = 0x10000000                   # guarded RAM range (peek/peekc)
+RAM_HI = 0x28000000
+STASH = 0x10115a00                    # v4: live-frame stash the LV-commit hook writes (in the idle log ring)
+STASH_MAGIC = 0xf0ca5eed
+STASH_LEN = 0x20
 RESP_OK = 0x2001
 RESP_SESSION_OPEN = 0x201e
 PTP_CLASS = 6
 CHUNK = 0x8000                       # bytes per peek op (firmware clamps to 0x7fff4)
+IO_CHUNK = 0x1000                    # bytes per peekio op (firmware caps a register read to 0x1000)
 PTPIP_PORT = 15740
 LOGCTL = 0x100a1bb0                  # log control block: [0]=write idx, [2](off 8)=read idx
 RING_BASE = 0x100f5a74               # debug log ring: RING_SLOTS slots of SLOT bytes each
@@ -75,21 +96,63 @@ class Session:
 
     opened = False                       # set True once OpenSession succeeds
 
-    def peek(self, addr, length):
+    def _read(self, opcode, addr, length, chunk):
+        """Read [addr, addr+length) via a vendor read op, chunked. Stops early if the
+        firmware returns a short data phase (it clamped to a region/window end)."""
         out = bytearray()
         got = 0
         while got < length:
-            n = min(CHUNK, length - got)
-            data, code, _p = self._operation(OP_PEEK, (addr + got, n))
+            n = min(chunk, length - got)
+            data, code, _p = self._operation(opcode, (addr + got, n))
             if code != RESP_OK:
-                raise PtpError(f"peek @0x{addr + got:08x} len {n}: {resp_name(code)}")
+                raise PtpError(f"op 0x{opcode:04x} @0x{addr + got:08x} len {n}: {resp_name(code)}")
             if not data:
-                raise PtpError(f"peek @0x{addr + got:08x}: empty data phase")
+                raise PtpError(f"op 0x{opcode:04x} @0x{addr + got:08x}: empty data phase")
             out += data
             got += len(data)
             if len(data) < n:            # firmware clamped: stop
                 break
         return bytes(out)
+
+    def peek(self, addr, length):
+        """RAM read (op 0x90D0). Cached-band (0x10000000..0x11FFFFFF) reads may be stale."""
+        return self._read(OP_PEEK, addr, length, CHUNK)
+
+    def peekc(self, addr, length):
+        """RAM read with a D-cache invalidate first (v3, op 0x90D2), so a write-back-cached
+        DMA buffer reads coherently in-camera."""
+        return self._read(OP_PEEKC, addr, length, CHUNK)
+
+    def peekio(self, addr, length):
+        """HW-register read (v3, op 0x90D1) over the compositor window. Device reads are
+        word-granular: the address must be 4-aligned; length is rounded up to a word."""
+        if addr & 3:
+            raise PtpError("peekio: address must be 4-byte aligned (device registers)")
+        length = (length + 3) & ~3
+        return self._read(OP_PEEKIO, addr, length, IO_CHUNK)
+
+    def read_stash(self):
+        """Read the v4 LV-commit stash: {magic, frame, layerobj, buf, width, height, kind, fmt}."""
+        d = self.peek(STASH, STASH_LEN)
+        magic, frame, layerobj, buf, w, h, kind, fmt = struct.unpack_from("<8I", d, 0)
+        return dict(magic=magic, frame=frame, layerobj=layerobj, buf=buf,
+                    width=w & 0xffff, height=h & 0xffff, kind=kind, fmt=fmt)
+
+    def grab(self, out=None, bpp=2):
+        """Read the v4 stash, then dump the live frame buffer it points at (via peekc, so a
+        write-back-cached DMA buffer reads coherently). Returns (stash_dict, frame_bytes)."""
+        s = self.read_stash()
+        if s["magic"] != STASH_MAGIC:
+            raise PtpError(f"stash magic 0x{s['magic']:08x} != 0x{STASH_MAGIC:08x} - the hook "
+                           "hasn't run (is this the v4 build, and the camera in live view?)")
+        w, h, buf = s["width"], s["height"], s["buf"]
+        if not (RAM_LO <= buf < RAM_HI) or not (0 < w <= 8192 and 0 < h <= 8192):
+            raise PtpError(f"stash looks invalid: buf=0x{buf:08x} dims={w}x{h} - not dumping")
+        data = self.peekc(buf, w * h * bpp)
+        if out:
+            with open(out, "wb") as fh:
+                fh.write(data)
+        return s, data
 
     def device_info(self):
         data, code, _p = self._operation(OP_GET_DEVICE_INFO)
@@ -419,6 +482,10 @@ class _SoftParser(argparse.ArgumentParser):
 REPL_HELP = (
     "commands (one per line):\n"
     "  peek ADDR LEN [-o FILE]            read RAM: hex dump, or raw bytes to FILE\n"
+    "  peekc ADDR LEN [-o FILE]           read RAM with a D-cache invalidate first (v3)\n"
+    "  peekio ADDR LEN [-o FILE]          read a HW-register window, e.g. 0x08004000 (v3)\n"
+    "  stash                              show the v4 LV-commit stash (live layerobj/buf/dims)\n"
+    "  grab [-o FILE] [--bpp N]           dump the live frame the stash points at (v4)\n"
     "  log [-n N] [--all] [--min-level L] decode the debug log ring\n"
     "  info                               GetDeviceInfo (liveness check)\n"
     "  help                               show this help\n"
@@ -426,18 +493,26 @@ REPL_HELP = (
 )
 
 
-def _repl_peek(cam, parser, args):
-    a = parser.parse_args(args)
-    t0 = time.time()
-    data = cam.peek(a.addr, a.length)
-    dt = time.time() - t0
-    if a.out:
-        with open(a.out, "wb") as fh:
+def _fmt_stash(s):
+    return (f"magic=0x{s['magic']:08x} frame={s['frame']} layerobj=0x{s['layerobj']:08x} "
+            f"buf=0x{s['buf']:08x} {s['width']}x{s['height']} kind={s['kind']} fmt={s['fmt']}")
+
+
+def _emit_read(data, addr, out, dt):
+    if out:
+        with open(out, "wb") as fh:
             fh.write(data)
-        print(f"wrote {len(data)} bytes from 0x{a.addr:08x} to {a.out} "
+        print(f"wrote {len(data)} bytes from 0x{addr:08x} to {out} "
               f"({len(data) / max(dt, 1e-6) / 1024:.0f} KiB/s)")
     else:
-        hexdump(data, a.addr)
+        hexdump(data, addr)
+
+
+def _repl_read(cam, method, parser, args):
+    a = parser.parse_args(args)
+    t0 = time.time()
+    data = method(a.addr, a.length)
+    _emit_read(data, a.addr, a.out, time.time() - t0)
 
 
 def _repl_input(cam, idle, prompt="peek> "):
@@ -465,6 +540,10 @@ def do_repl(cam, a):
     lg.add_argument("-n", "--tail", type=int, default=50)
     lg.add_argument("--all", action="store_true")
     lg.add_argument("--min-level", type=int, default=None, dest="min_level")
+    gp = _SoftParser(prog="grab", add_help=False)
+    gp.add_argument("-o", "--out", default="tmp/postflash/frame.bin")
+    gp.add_argument("--bpp", type=int, default=2)
+    gp.add_argument("--stash-only", action="store_true")
     print("# persistent session open - one PTP-IP session, many ops. "
           "'help' for commands, 'quit'/Ctrl-D to leave.", file=sys.stderr)
     while True:
@@ -494,7 +573,20 @@ def do_repl(cam, a):
                 data, code = cam.device_info()
                 print(f"GetDeviceInfo: {resp_name(code)}, {len(data)} bytes")
             elif cmd == "peek":
-                _repl_peek(cam, pk, rest)
+                _repl_read(cam, cam.peek, pk, rest)
+            elif cmd == "peekc":
+                _repl_read(cam, cam.peekc, pk, rest)
+            elif cmd == "peekio":
+                _repl_read(cam, cam.peekio, pk, rest)
+            elif cmd == "stash":
+                print(_fmt_stash(cam.read_stash()), file=sys.stderr)
+            elif cmd == "grab":
+                ga = gp.parse_args(rest)
+                if ga.stash_only:
+                    print(_fmt_stash(cam.read_stash()), file=sys.stderr)
+                else:
+                    s, data = cam.grab(ga.out, ga.bpp)
+                    print(_fmt_stash(s) + f"  -> wrote {len(data)} B to {ga.out}", file=sys.stderr)
             elif cmd == "log":
                 largs = lg.parse_args(
                     rest, namespace=argparse.Namespace(follow=False, interval=1.0))
@@ -525,10 +617,17 @@ def main(argv=None):
     ap.add_argument("--pid", type=lambda s: int(s, 0), default=None, help="USB product id")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("info", help="GetDeviceInfo (connectivity test)")
-    p = sub.add_parser("peek", help="read camera RAM")
-    p.add_argument("addr", type=lambda s: int(s, 0))
-    p.add_argument("length", type=lambda s: int(s, 0))
-    p.add_argument("-o", "--out", help="write raw bytes to this file instead of a hex dump")
+    for _name, _help in (("peek", "read camera RAM (op 0x90D0)"),
+                         ("peekc", "read RAM with a D-cache invalidate first (v3, op 0x90D2)"),
+                         ("peekio", "read a HW-register window, e.g. 0x08004000 (v3, op 0x90D1)")):
+        _p = sub.add_parser(_name, help=_help)
+        _p.add_argument("addr", type=lambda s: int(s, 0))
+        _p.add_argument("length", type=lambda s: int(s, 0))
+        _p.add_argument("-o", "--out", help="write raw bytes to this file instead of a hex dump")
+    g = sub.add_parser("grab", help="v4: read the LV-commit stash, dump the live frame buffer (peekc)")
+    g.add_argument("-o", "--out", default="tmp/postflash/frame.bin", help="raw frame output file")
+    g.add_argument("--bpp", type=int, default=2, help="bytes per pixel for the buffer size (default 2 = YUV422)")
+    g.add_argument("--stash-only", action="store_true", help="just print the stash, don't dump the buffer")
     pl = sub.add_parser("log", help="decode and print the camera's debug log ring")
     pl.add_argument("-n", "--tail", type=int, default=50, help="show the last N entries (default 50)")
     pl.add_argument("--all", action="store_true", help="show the whole ring, not just the tail")
@@ -567,17 +666,18 @@ def main(argv=None):
             data, code = cam.device_info()
             print(f"GetDeviceInfo: {resp_name(code)}, {len(data)} bytes of device info")
             print("session OK - the camera is talking PTP. Try: peek 0x10000000 256")
-        elif a.cmd == "peek":
+        elif a.cmd in ("peek", "peekc", "peekio"):
+            method = {"peek": cam.peek, "peekc": cam.peekc, "peekio": cam.peekio}[a.cmd]
             t0 = time.time()
-            data = cam.peek(a.addr, a.length)
-            dt = time.time() - t0
-            if a.out:
-                with open(a.out, "wb") as fh:
-                    fh.write(data)
-                print(f"wrote {len(data)} bytes from 0x{a.addr:08x} to {a.out} "
-                      f"({len(data) / max(dt, 1e-6) / 1024:.0f} KiB/s)")
+            data = method(a.addr, a.length)
+            _emit_read(data, a.addr, a.out, time.time() - t0)
+        elif a.cmd == "grab":
+            if a.stash_only:
+                print(_fmt_stash(cam.read_stash()))
             else:
-                hexdump(data, a.addr)
+                s, data = cam.grab(a.out, a.bpp)
+                print(_fmt_stash(s))
+                print(f"wrote {len(data)} bytes to {a.out}")
         elif a.cmd == "log":
             do_log(cam, a)
         elif a.cmd == "repl":
